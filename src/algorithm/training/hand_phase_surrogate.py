@@ -150,6 +150,22 @@ class AdditiveResidualSurrogateConfig:
     use_free_field_features: bool = True
 
 
+@dataclass(frozen=True)
+class EmitterConditionedSurrogateConfig:
+    geometry_dim: int = 61
+    geometry_latent_dim: int = 256
+    coordinate_latent_dim: int = 192
+    hidden_dim: int = 512
+    num_emitters: int = 256
+    coordinate_fourier_bands: int = 8
+    geometry_blocks: int = 4
+    coordinate_blocks: int = 3
+    decoder_blocks: int = 5
+    emitter_chunk_size: int = 64
+    dropout: float = 0.0
+    use_free_field_features: bool = True
+
+
 class AdditiveResidualBEMSurrogate(nn.Module):
     """Predict the additive BEM correction for a hand-conditioned scene."""
 
@@ -285,6 +301,161 @@ class AdditiveResidualBEMSurrogate(nn.Module):
             "delta": delta,
             "delta_real": d_real,
             "delta_imag": d_imag,
+            "free_response": h_free,
+            "phase": phase,
+        }
+        if unbatched:
+            return {key: value.squeeze(0) for key, value in result.items()}
+        return result
+
+
+class EmitterConditionedAdditiveResidualBEMSurrogate(nn.Module):
+    """Emitter-conditioned v2 surrogate.
+
+    The v1 model decodes a 256-channel residual vector for each target. This
+    v2 model makes the emitter position explicit and predicts one complex
+    residual per ``(target, emitter)`` pair. It also encodes both absolute target
+    coordinates and coordinates relative to the hand root translation.
+    """
+
+    def __init__(
+        self,
+        emitter_centers_m: Tensor,
+        wave_number: float,
+        emitter_amplitudes: Tensor | None = None,
+        config: EmitterConditionedSurrogateConfig | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config or EmitterConditionedSurrogateConfig()
+        if emitter_centers_m.shape != (self.config.num_emitters, 3):
+            raise ValueError(
+                f"emitter_centers_m must have shape ({self.config.num_emitters}, 3), "
+                f"got {tuple(emitter_centers_m.shape)}"
+            )
+        self.register_buffer("emitter_centers_m", emitter_centers_m.detach().clone().float())
+        amplitudes = torch.ones(self.config.num_emitters) if emitter_amplitudes is None else emitter_amplitudes
+        if amplitudes.shape != (self.config.num_emitters,):
+            raise ValueError(f"emitter_amplitudes must have shape ({self.config.num_emitters},)")
+        self.register_buffer("emitter_amplitudes", amplitudes.detach().clone().float())
+        self.wave_number = float(wave_number)
+
+        self.geometry_encoder = _make_mlp(
+            self.config.geometry_dim,
+            self.config.geometry_latent_dim,
+            self.config.geometry_latent_dim,
+            self.config.geometry_blocks,
+            self.config.dropout,
+        )
+        self.coordinate_fourier = FourierFeatures(
+            input_dim=9,
+            num_bands=self.config.coordinate_fourier_bands,
+            min_frequency=1.0,
+            max_frequency=128.0,
+            include_input=True,
+        )
+        self.coordinate_encoder = _make_mlp(
+            self.coordinate_fourier.output_dim,
+            self.config.coordinate_latent_dim,
+            self.config.coordinate_latent_dim,
+            self.config.coordinate_blocks,
+            self.config.dropout,
+        )
+        free_dim = 2 if self.config.use_free_field_features else 0
+        decoder_input_dim = self.config.geometry_latent_dim + self.config.coordinate_latent_dim + free_dim
+        self.residual_decoder = _make_mlp(
+            decoder_input_dim,
+            self.config.hidden_dim,
+            2,
+            self.config.decoder_blocks,
+            self.config.dropout,
+        )
+
+    def encode_geometry(
+        self,
+        shape_beta: Tensor,
+        hand_pose: Tensor,
+        root_rotation: Tensor,
+        root_translation_m: Tensor,
+    ) -> Tensor:
+        geometry = torch.cat([shape_beta, hand_pose, root_rotation, root_translation_m], dim=-1)
+        if geometry.shape[-1] != self.config.geometry_dim:
+            raise ValueError(f"geometry feature dim must be {self.config.geometry_dim}, got {geometry.shape[-1]}")
+        return self.geometry_encoder(geometry)
+
+    def free_field_response(self, target_world_m: Tensor) -> Tensor:
+        return compute_point_free_field_response(
+            target_world_m,
+            self.emitter_centers_m,
+            self.wave_number,
+            self.emitter_amplitudes,
+        )
+
+    def _coordinate_features(
+        self,
+        targets: Tensor,
+        root_translation_m: Tensor,
+        emitter_centers_m: Tensor,
+    ) -> Tensor:
+        batch_size, target_count = targets.shape[:2]
+        emitter_count = int(emitter_centers_m.shape[0])
+        root = _expand_geometry_feature(root_translation_m, batch_size)
+        target_rel = targets - root[:, None, :]
+        emitters = emitter_centers_m.to(device=targets.device, dtype=targets.dtype)
+        emitter_rel = emitters[None, None, :, :] - root[:, None, None, :]
+
+        target_abs = targets[:, :, None, :].expand(batch_size, target_count, emitter_count, 3)
+        target_rel_expanded = target_rel[:, :, None, :].expand_as(target_abs)
+        emitter_rel_expanded = emitter_rel.expand(batch_size, target_count, emitter_count, 3)
+        coordinates = torch.cat([target_abs, target_rel_expanded, emitter_rel_expanded], dim=-1)
+        return self.coordinate_encoder(self.coordinate_fourier(coordinates))
+
+    def forward(
+        self,
+        shape_beta: Tensor,
+        hand_pose: Tensor,
+        root_rotation: Tensor,
+        root_translation_m: Tensor,
+        target_world_m: Tensor,
+        target_category: Tensor | None = None,
+    ) -> dict[str, Tensor]:
+        del target_category
+        targets, unbatched = _as_batched_targets(target_world_m)
+        batch_size, target_count = targets.shape[:2]
+
+        g = self.encode_geometry(shape_beta, hand_pose, root_rotation, root_translation_m)
+        g = _expand_geometry_feature(g, batch_size)
+        g = g[:, None, None, :]
+        h_free = self.free_field_response(targets)
+
+        chunk_size = max(1, int(self.config.emitter_chunk_size))
+        residual_chunks: list[Tensor] = []
+        for start in range(0, self.config.num_emitters, chunk_size):
+            end = min(start + chunk_size, self.config.num_emitters)
+            emitter_count = end - start
+            coordinate_latent = self._coordinate_features(
+                targets,
+                root_translation_m,
+                self.emitter_centers_m[start:end],
+            )
+            g_chunk = g.expand(batch_size, target_count, emitter_count, -1)
+            h_free_chunk = h_free[:, :, start:end]
+            decoder_inputs = [g_chunk, coordinate_latent]
+            if self.config.use_free_field_features:
+                decoder_inputs.append(torch.stack([h_free_chunk.real, h_free_chunk.imag], dim=-1).to(targets.dtype))
+            decoder_in = torch.cat(decoder_inputs, dim=-1)
+            residual_chunks.append(self.residual_decoder(decoder_in))
+        residual_raw = torch.cat(residual_chunks, dim=-2)
+        delta = torch.complex(residual_raw[..., 0], residual_raw[..., 1])
+        response = h_free + delta
+        phase = torch.remainder(-torch.angle(response), 2.0 * torch.pi)
+
+        result = {
+            "response": response,
+            "response_real": response.real,
+            "response_imag": response.imag,
+            "delta": delta,
+            "delta_real": delta.real,
+            "delta_imag": delta.imag,
             "free_response": h_free,
             "phase": phase,
         }

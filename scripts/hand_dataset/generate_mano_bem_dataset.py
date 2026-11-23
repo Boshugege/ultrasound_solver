@@ -26,7 +26,8 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from algorithm.bem.scene_solver import BemSceneSolver  # noqa: E402
+from algorithm.bem.realtime import FocusSession  # noqa: E402
+from algorithm.bem.scene_solver import BemSceneSolver, obstacle_surface, planes_from_config  # noqa: E402
 from algorithm.config import SimulationConfig  # noqa: E402
 from algorithm.hand.mano_model import (  # noqa: E402
     MANOHandModel,
@@ -36,6 +37,7 @@ from algorithm.hand.mano_model import (  # noqa: E402
     write_vtk,
 )
 from algorithm.hand.procedural_rig import rotation_matrix_xyz  # noqa: E402
+from algorithm.physics.transducer_array import TransducerArray  # noqa: E402
 from run_ok_hand_bem_demo import _build_config, _write_yaml  # noqa: E402
 
 
@@ -43,6 +45,9 @@ SCHEMA_VERSION = 1
 TARGET_CATEGORIES = {"uniform": 0, "near_hand": 1, "trajectory": 2}
 WORKSPACE_LO = np.array([0.020, 0.020, 0.025], dtype=np.float64)
 WORKSPACE_HI = np.array([0.160, 0.160, 0.145], dtype=np.float64)
+# cupy.cuda.memory.OutOfMemoryError subclasses MemoryError; OOM surfaces are skipped
+# per articulation instead of aborting the whole generation run.
+RECOVERABLE_BEM_ERRORS = (FloatingPointError, np.linalg.LinAlgError, RuntimeError, ValueError, MemoryError)
 
 
 def parse_args() -> argparse.Namespace:
@@ -52,16 +57,56 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default=str(ROOT / "outputs/hand_phase_surrogate_pilot_v1"))
     parser.add_argument("--num-geometries", type=int, default=500)
     parser.add_argument("--targets-per-geometry", type=int, default=64)
+    parser.add_argument("--articulations", type=int, default=0,
+                        help="Number of distinct hand articulations. When positive, overrides num-geometries as "
+                             "articulations * rigid-variants-per-articulation.")
+    parser.add_argument("--rigid-variants-per-articulation", type=int, default=1,
+                        help="Rigid pose variants sampled for each fixed hand articulation.")
+    parser.add_argument("--targets-per-variant", type=int, default=0,
+                        help="Targets sampled for each rigid variant. When positive with --articulations, overrides "
+                             "--targets-per-geometry.")
     parser.add_argument("--num-shapes", type=int, default=10)
     parser.add_argument("--seed", type=int, default=20261102)
+    parser.add_argument("--teacher-backend", choices=["focus_session", "scene"], default="focus_session",
+                        help="BEM response backend. focus_session matches the realtime 33.3/7.7 FPS path; "
+                             "scene uses BemSceneSolver.target_response directly.")
     parser.add_argument("--teacher-profile", choices=["pilot", "high"], default="pilot")
+    parser.add_argument("--obstacle-remesh", action=argparse.BooleanOptionalAction, default=False,
+                        help="Remesh the closed MANO obstacle before BEM assembly")
+    parser.add_argument("--bem-elements-per-wavelength", type=float, default=2.0,
+                        help="BEM surface element density used when remeshing; 4.0 means about lambda/4")
+    parser.add_argument("--target-mode", choices=["uniform", "trajectory", "mixed"], default="uniform",
+                        help="Target sampling mode. trajectory samples an ordered moving target path for "
+                             "FocusSession warm starts; uniform samples independent workspace targets; "
+                             "mixed keeps the legacy uniform/near_hand/trajectory mixture.")
     parser.add_argument("--target-clearance-m", type=float, default=0.005)
+    parser.add_argument("--max-bem-elements", type=int, default=0,
+                        help="Skip an articulation when its remeshed BEM surface exceeds this element count; "
+                             "0 disables the guard.")
+    parser.add_argument("--slow-articulation-seconds", type=float, default=0.0,
+                        help="Skip the remaining variants of an articulation after a completed geometry exceeds "
+                             "this wall-clock time in seconds; 0 disables the guard.")
     parser.add_argument("--max-new", type=int, default=0,
                         help="Stop after this many new geometries; 0 processes all missing geometries")
     parser.add_argument("--stage", choices=["all", "geometry", "labels"], default="all",
                         help=argparse.SUPPRESS)
     parser.add_argument("--stop-on-error", action="store_true")
     return parser.parse_args()
+
+
+def _normalize_dataset_args(args: argparse.Namespace) -> None:
+    if args.articulations > 0:
+        if args.rigid_variants_per_articulation <= 0:
+            raise SystemExit("--rigid-variants-per-articulation must be positive")
+        targets_per_variant = args.targets_per_variant or args.targets_per_geometry
+        if targets_per_variant <= 0:
+            raise SystemExit("--targets-per-variant must be positive")
+        args.num_geometries = int(args.articulations) * int(args.rigid_variants_per_articulation)
+        args.targets_per_geometry = int(targets_per_variant)
+    else:
+        args.articulations = int(args.num_geometries)
+        args.rigid_variants_per_articulation = 1
+        args.targets_per_variant = int(args.targets_per_geometry)
 
 
 def _atomic_json(path: Path, data: dict) -> None:
@@ -154,15 +199,31 @@ def _manifest(args: argparse.Namespace, values: np.ndarray, output_dir: Path) ->
             "schema_version": SCHEMA_VERSION,
             "seed": args.seed,
             "targets_per_geometry": args.targets_per_geometry,
+            "articulations": args.articulations,
+            "rigid_variants_per_articulation": args.rigid_variants_per_articulation,
+            "targets_per_variant": args.targets_per_variant,
             "num_shapes": args.num_shapes,
+            "teacher_backend": args.teacher_backend,
             "teacher_profile": args.teacher_profile,
+            "obstacle_remesh": args.obstacle_remesh,
+            "bem_elements_per_wavelength": args.bem_elements_per_wavelength,
+            "target_mode": args.target_mode,
             "target_clearance_m": args.target_clearance_m,
         }
-        mismatches = {
-            key: (data.get(key), value)
-            for key, value in expected.items()
-            if data.get(key) != value
+        legacy_defaults = {
+            "obstacle_remesh": False,
+            "bem_elements_per_wavelength": 2.0,
+            "target_mode": "mixed",
+            "teacher_backend": "scene",
+            "articulations": data.get("num_geometries"),
+            "rigid_variants_per_articulation": 1,
+            "targets_per_variant": data.get("targets_per_geometry"),
         }
+        mismatches = {}
+        for key, value in expected.items():
+            actual = data.get(key, legacy_defaults.get(key))
+            if actual != value:
+                mismatches[key] = (actual, value)
         if mismatches:
             raise ValueError(f"Existing dataset configuration differs: {mismatches}")
         if args.num_geometries > int(data.get("num_geometries", 0)):
@@ -181,10 +242,17 @@ def _manifest(args: argparse.Namespace, values: np.ndarray, output_dir: Path) ->
         "seed": args.seed,
         "num_geometries": args.num_geometries,
         "targets_per_geometry": args.targets_per_geometry,
+        "articulations": args.articulations,
+        "rigid_variants_per_articulation": args.rigid_variants_per_articulation,
+        "targets_per_variant": args.targets_per_variant,
         "num_shapes": args.num_shapes,
         "shape_source_indices": shape_indices.tolist(),
         "shape_splits": _shape_splits(args.num_shapes, rng),
+        "teacher_backend": args.teacher_backend,
         "teacher_profile": args.teacher_profile,
+        "obstacle_remesh": args.obstacle_remesh,
+        "bem_elements_per_wavelength": args.bem_elements_per_wavelength,
+        "target_mode": args.target_mode,
         "target_clearance_m": args.target_clearance_m,
         "target_categories": TARGET_CATEGORIES,
         "input_schema": {
@@ -193,6 +261,8 @@ def _manifest(args: argparse.Namespace, values: np.ndarray, output_dir: Path) ->
             "root_rotation": [3],
             "root_translation_m": [3],
             "target_world_m": ["N", 3],
+            "articulation_index": [],
+            "rigid_variant_index": [],
         },
         "label_schema": {
             "response_real": ["N", 256],
@@ -223,8 +293,12 @@ def _make_geometry(
     manifest: dict,
     geometry_index: int,
 ) -> dict:
-    rng = np.random.default_rng(int(manifest["seed"]) + 104729 * geometry_index)
-    shape_slot = geometry_index % int(manifest["num_shapes"])
+    variants = int(manifest.get("rigid_variants_per_articulation", 1))
+    articulation_index = geometry_index // variants
+    rigid_variant_index = geometry_index % variants
+    rng = np.random.default_rng(int(manifest["seed"]) + 104729 * articulation_index)
+    variant_rng = np.random.default_rng(int(manifest["seed"]) + 104729 * articulation_index + 7919 * rigid_variant_index)
+    shape_slot = articulation_index % int(manifest["num_shapes"])
     shape_source_index = int(manifest["shape_source_indices"][shape_slot])
     pose_source_index = int(rng.integers(0, len(values)))
     shape = values[shape_source_index, 48:58].astype(np.float64)
@@ -232,8 +306,14 @@ def _make_geometry(
     pose = np.concatenate([np.zeros(3, dtype=np.float64), hand_pose])
 
     vertices, faces, joints = model.mesh_from_arrays(pose, shape)
-    center_m = rng.uniform([0.085, 0.075, 0.065], [0.115, 0.125, 0.095])
-    rotation_deg = rng.uniform([-12.0, -18.0, -12.0], [12.0, 18.0, 12.0])
+    base_center_m = rng.uniform([0.085, 0.075, 0.065], [0.115, 0.125, 0.095])
+    base_rotation_deg = rng.uniform([-12.0, -18.0, -12.0], [12.0, 18.0, 12.0])
+    if rigid_variant_index == 0:
+        center_m = base_center_m
+        rotation_deg = base_rotation_deg
+    else:
+        center_m = base_center_m + variant_rng.uniform([-0.010, -0.010, -0.006], [0.010, 0.010, 0.006])
+        rotation_deg = base_rotation_deg + variant_rng.uniform([-5.0, -5.0, -5.0], [5.0, 5.0, 5.0])
     scene_vertices, scene_joints = place_mano_mesh(
         vertices,
         joints,
@@ -265,6 +345,8 @@ def _make_geometry(
         "root_translation_m": np.asarray(scene_joints[0], dtype=np.float64),
         "scene_center_m": center_m,
         "scene_rotation_deg": rotation_deg,
+        "articulation_index": articulation_index,
+        "rigid_variant_index": rigid_variant_index,
         "shape_slot": shape_slot,
         "shape_source_index": shape_source_index,
         "pose_source_index": pose_source_index,
@@ -297,12 +379,20 @@ def _collect_targets(
     rng: np.random.Generator,
     count: int,
     clearance_m: float,
+    mode: str,
 ) -> tuple[np.ndarray, np.ndarray]:
-    category_counts = {
-        "uniform": int(round(0.50 * count)),
-        "near_hand": int(round(0.30 * count)),
-    }
-    category_counts["trajectory"] = count - sum(category_counts.values())
+    if mode == "uniform":
+        category_counts = {"uniform": count}
+    elif mode == "trajectory":
+        category_counts = {"trajectory": count}
+    elif mode == "mixed":
+        category_counts = {
+            "uniform": int(round(0.50 * count)),
+            "near_hand": int(round(0.30 * count)),
+        }
+        category_counts["trajectory"] = count - sum(category_counts.values())
+    else:
+        raise ValueError(f"Unknown target sampling mode: {mode!r}")
     accepted_points: list[np.ndarray] = []
     accepted_categories: list[np.ndarray] = []
 
@@ -320,6 +410,21 @@ def _collect_targets(
                 lo = np.maximum(WORKSPACE_LO, bounds[:, 0] - 0.040)
                 hi = np.minimum(WORKSPACE_HI, bounds[:, 1] + 0.040)
                 candidates = rng.uniform(lo, hi, size=(batch_size, 3))
+            elif mode == "trajectory":
+                path_count = max(batch_size, needed * 4)
+                t = np.linspace(0.0, 1.0, path_count, endpoint=False)
+                phase = float(rng.uniform(0.0, 2.0 * np.pi))
+                radius = float(rng.uniform(0.020, 0.050))
+                center_xy = rng.uniform([0.060, 0.060], [0.100, 0.100])
+                z0 = float(rng.uniform(0.050, 0.120))
+                drift = rng.uniform([-0.020, -0.020, -0.012], [0.020, 0.020, 0.012])
+                theta = phase + 2.0 * np.pi * t
+                candidates = np.column_stack([
+                    center_xy[0] + drift[0] * (t - 0.5) + radius * np.cos(theta),
+                    center_xy[1] + drift[1] * (t - 0.5) + radius * np.sin(theta),
+                    z0 + drift[2] * (t - 0.5) + 0.006 * np.sin(2.0 * theta),
+                ])
+                candidates = np.clip(candidates, WORKSPACE_LO, WORKSPACE_HI)
             else:
                 angles = rng.uniform(0.0, 2.0 * np.pi, size=batch_size)
                 radii = rng.uniform(0.015, 0.060, size=batch_size)
@@ -345,6 +450,8 @@ def _collect_targets(
 
     targets = np.concatenate(accepted_points, axis=0)
     categories = np.concatenate(accepted_categories, axis=0)
+    if mode == "trajectory":
+        return targets, categories
     order = rng.permutation(len(targets))
     return targets[order], categories[order]
 
@@ -355,11 +462,15 @@ def _teacher_config(
     first_target: np.ndarray,
     geometry_dir: Path,
     profile: str,
+    *,
+    obstacle_remesh: bool,
+    bem_elements_per_wavelength: float,
 ) -> Path:
     points = np.asarray(mesh.points, dtype=np.float64)
     mesh_center = 0.5 * (points.min(axis=0) + points.max(axis=0))
     raw = _build_config(mesh_file.resolve(), mesh_center, first_target, geometry_dir)
-    raw["obstacles"][0]["remesh"] = False
+    raw["obstacles"][0]["remesh"] = bool(obstacle_remesh)
+    raw["solver"]["bem_elements_per_wavelength"] = float(bem_elements_per_wavelength)
     if profile == "high":
         raw["solver"].update({
             "bem_rtol": 1.0e-4,
@@ -382,6 +493,111 @@ def _release_solver(solver: BemSceneSolver | None) -> None:
         pass
 
 
+def _release_cuda_memory() -> None:
+    gc.collect()
+    try:
+        import cupy as cp
+
+        cp.get_default_memory_pool().free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+    except Exception:
+        pass
+
+
+def _surface_from_config(cfg: SimulationConfig) -> tuple[np.ndarray, np.ndarray]:
+    vertices, faces, offset = [], [], 0
+    element_size = cfg.wavelength / float(cfg.solver.get("bem_elements_per_wavelength", 5.0))
+    for obstacle in cfg.obstacles:
+        v, f = obstacle_surface(obstacle, element_size)
+        vertices.append(v)
+        faces.append(f + offset)
+        offset += len(v)
+    if not vertices:
+        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
+    return np.concatenate(vertices), np.concatenate(faces)
+
+
+def _focus_session_target_response(
+    cfg: SimulationConfig,
+    targets: np.ndarray,
+) -> tuple[np.ndarray, int, TransducerArray]:
+    transducers = TransducerArray(cfg)
+    vertices, faces = _surface_from_config(cfg)
+    session = FocusSession(
+        transducers.centers,
+        cfg.specs.diameter,
+        k=cfg.k0,
+        planes=planes_from_config(cfg),
+        rtol=float(cfg.solver.get("bem_rtol", 1e-2)),
+    )
+    session.set_surface(vertices, faces, rigid_motion=False)
+
+    rows = []
+    for slot, target in enumerate(np.atleast_2d(np.asarray(targets, dtype=np.float64))):
+        row = session.response_row(target, slot=slot)
+        rows.append(row.get() if hasattr(row, "get") else np.asarray(row))
+    response = np.asarray(rows) * transducers.amplitudes[None, :]
+    bem_elements = int(session.bem.n if session.bem is not None else 0)
+    session.bem = None
+    _release_cuda_memory()
+    return response, bem_elements, transducers
+
+
+def _response_rows_from_focus_session(
+    session: FocusSession,
+    targets: np.ndarray,
+    amplitudes: np.ndarray,
+    sequential_slot: int | None = None,
+) -> np.ndarray:
+    rows = []
+    for slot, target in enumerate(np.atleast_2d(np.asarray(targets, dtype=np.float64))):
+        row = session.response_row(target, slot=slot if sequential_slot is None else sequential_slot)
+        rows.append(row.get() if hasattr(row, "get") else np.asarray(row))
+    return np.asarray(rows) * amplitudes[None, :]
+
+
+def _safe_focus_session_response(
+    transducers: TransducerArray,
+    cfg: SimulationConfig,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    targets: np.ndarray,
+    sequential_slot: int | None = None,
+) -> np.ndarray:
+    session = FocusSession(
+        transducers.centers,
+        cfg.specs.diameter,
+        k=cfg.k0,
+        planes=planes_from_config(cfg),
+        rtol=float(cfg.solver.get("bem_rtol", 1e-2)),
+        block_size=None,
+    )
+    session.set_surface(vertices, faces, rigid_motion=False)
+    try:
+        return _response_rows_from_focus_session(session, targets, transducers.amplitudes, sequential_slot)
+    finally:
+        session.bem = None
+        _release_cuda_memory()
+
+
+def _rigid_transform(source: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    source = np.asarray(source, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    if source.shape != target.shape or source.ndim != 2 or source.shape[1] != 3:
+        raise ValueError(f"Rigid transform needs matching Nx3 arrays, got {source.shape} and {target.shape}")
+    source_center = source.mean(axis=0)
+    target_center = target.mean(axis=0)
+    x = source - source_center
+    y = target - target_center
+    u, _, vt = np.linalg.svd(x.T @ y)
+    rotation = vt.T @ u.T
+    if np.linalg.det(rotation) < 0:
+        vt[-1, :] *= -1.0
+        rotation = vt.T @ u.T
+    translation = target_center - source_center @ rotation
+    return rotation, translation
+
+
 def _sample_path(output_dir: Path, split: str, geometry_index: int) -> Path:
     return output_dir / "samples" / split / f"geometry_{geometry_index:06d}.npz"
 
@@ -398,7 +614,7 @@ def _prepare_geometry_stage(
 ) -> int:
     pending = []
     for geometry_index in range(args.num_geometries):
-        shape_slot = geometry_index % int(manifest["num_shapes"])
+        shape_slot = (geometry_index // int(manifest.get("rigid_variants_per_articulation", 1))) % int(manifest["num_shapes"])
         split = manifest["shape_splits"][shape_slot]
         if _sample_path(output_dir, split, geometry_index).is_file():
             continue
@@ -413,7 +629,7 @@ def _prepare_geometry_stage(
     model = MANOHandModel(args.mano_model_dir, hand="right", device="cpu")
     prepared = 0
     for geometry_index in pending:
-        shape_slot = geometry_index % int(manifest["num_shapes"])
+        shape_slot = (geometry_index // int(manifest.get("rigid_variants_per_articulation", 1))) % int(manifest["num_shapes"])
         split = manifest["shape_splits"][shape_slot]
         input_path = _geometry_input_path(output_dir, geometry_index)
 
@@ -425,6 +641,7 @@ def _prepare_geometry_stage(
                 geometry["rng"],
                 args.targets_per_geometry,
                 args.target_clearance_m,
+                args.target_mode,
             )
             geometry_dir = input_path.parent
             write_vtk(
@@ -445,6 +662,8 @@ def _prepare_geometry_stage(
                 root_translation_m=np.asarray(geometry["root_translation_m"], dtype=np.float32),
                 scene_center_m=np.asarray(geometry["scene_center_m"], dtype=np.float32),
                 scene_rotation_deg=np.asarray(geometry["scene_rotation_deg"], dtype=np.float32),
+                articulation_index=np.int64(geometry["articulation_index"]),
+                rigid_variant_index=np.int32(geometry["rigid_variant_index"]),
                 target_world_m=np.asarray(targets, dtype=np.float32),
                 target_category=np.asarray(target_category, dtype=np.uint8),
                 preparation_seconds=np.float32(time.perf_counter() - geometry_started),
@@ -491,10 +710,12 @@ def _run_geometry_subprocess() -> None:
 
 def _write_progress(output_dir: Path, manifest: dict, started: float, failures: int) -> dict:
     completed = sum(1 for _ in (output_dir / "samples").glob("**/geometry_*.npz"))
+    skipped = len(_load_skipped_articulations(output_dir))
     progress = {
         "completed_geometries": completed,
         "requested_geometries": int(manifest["num_geometries"]),
         "completed_labels": completed * int(manifest["targets_per_geometry"]),
+        "skipped_articulations": skipped,
         "failures": failures,
         "elapsed_s": time.perf_counter() - started,
         "updated_unix_s": time.time(),
@@ -503,8 +724,93 @@ def _write_progress(output_dir: Path, manifest: dict, started: float, failures: 
     return progress
 
 
+def _load_skipped_articulations(output_dir: Path) -> set[int]:
+    path = output_dir / "skipped_articulations.jsonl"
+    skipped: set[int] = set()
+    if not path.is_file():
+        return skipped
+    with path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "articulation" in item:
+                skipped.add(int(item["articulation"]))
+    return skipped
+
+
+def _record_skipped_articulation(
+    output_dir: Path,
+    skipped_articulations: set[int],
+    articulation_index: int,
+    reason: str,
+    **details,
+) -> bool:
+    articulation_index = int(articulation_index)
+    if articulation_index in skipped_articulations:
+        return False
+    skipped_articulations.add(articulation_index)
+    record = {
+        "articulation": articulation_index,
+        "reason": reason,
+        "time_unix_s": time.time(),
+        **details,
+    }
+    with (output_dir / "skipped_articulations.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
+    print(json.dumps({"warning": "skip_articulation", **record}), file=sys.stderr)
+    return True
+
+
+def _scan_existing_slow_articulations(
+    output_dir: Path,
+    skipped_articulations: set[int],
+    *,
+    max_bem_elements: int,
+    slow_articulation_seconds: float,
+) -> None:
+    if max_bem_elements <= 0 and slow_articulation_seconds <= 0:
+        return
+    for sample_path in (output_dir / "samples").glob("**/geometry_*.npz"):
+        try:
+            with np.load(sample_path, allow_pickle=False) as sample:
+                articulation_index = int(sample["articulation_index"])
+                geometry_id = int(sample["geometry_id"])
+                bem_elements = int(sample["bem_elements"])
+                seconds = float(sample["geometry_seconds"] if "geometry_seconds" in sample else sample["label_seconds"])
+        except Exception:
+            continue
+        if max_bem_elements > 0 and bem_elements > max_bem_elements:
+            _record_skipped_articulation(
+                output_dir,
+                skipped_articulations,
+                articulation_index,
+                "max_bem_elements_existing_sample",
+                geometry=geometry_id,
+                bem_elements=bem_elements,
+                max_bem_elements=int(max_bem_elements),
+                sample=str(sample_path.relative_to(output_dir)),
+            )
+        elif slow_articulation_seconds > 0 and seconds > slow_articulation_seconds:
+            _record_skipped_articulation(
+                output_dir,
+                skipped_articulations,
+                articulation_index,
+                "slow_existing_sample",
+                geometry=geometry_id,
+                seconds=round(seconds, 3),
+                slow_articulation_seconds=float(slow_articulation_seconds),
+                sample=str(sample_path.relative_to(output_dir)),
+            )
+
+
 def main() -> None:
     args = parse_args()
+    _normalize_dataset_args(args)
     if args.num_geometries <= 0 or args.targets_per_geometry <= 0 or args.num_shapes <= 0:
         raise SystemExit("Geometry, target and shape counts must be positive")
 
@@ -524,13 +830,32 @@ def main() -> None:
     started = time.perf_counter()
     generated = 0
     failures = 0
+    skipped_articulations = _load_skipped_articulations(output_dir)
+    _scan_existing_slow_articulations(
+        output_dir,
+        skipped_articulations,
+        max_bem_elements=int(args.max_bem_elements),
+        slow_articulation_seconds=float(args.slow_articulation_seconds),
+    )
+    focus_session: FocusSession | None = None
+    focus_articulation: int | None = None
+    focus_base_vertices: np.ndarray | None = None
+    focus_base_faces: np.ndarray | None = None
+    focus_base_native_points: np.ndarray | None = None
+    focus_transducers: TransducerArray | None = None
 
-    for geometry_index in range(args.num_geometries):
+    try:
+      for geometry_index in range(args.num_geometries):
         input_path = _geometry_input_path(output_dir, geometry_index)
         if not input_path.is_file():
             continue
         with np.load(input_path, allow_pickle=False) as cached:
             split = str(cached["split"].item())
+            articulation_index_for_skip = int(
+                cached["articulation_index"] if "articulation_index" in cached.files else geometry_index
+            )
+        if articulation_index_for_skip in skipped_articulations:
+            continue
         sample_path = _sample_path(output_dir, split, geometry_index)
         if sample_path.is_file():
             continue
@@ -545,6 +870,8 @@ def main() -> None:
                 inputs = {name: cached[name] for name in cached.files}
             targets = np.asarray(inputs["target_world_m"], dtype=np.float64)
             target_category = np.asarray(inputs["target_category"], dtype=np.uint8)
+            articulation_index = int(inputs.get("articulation_index", geometry_index))
+            rigid_variant_index = int(inputs.get("rigid_variant_index", 0))
             mesh_file = geometry_dir / "hand.vtk"
             mesh = pv.read(mesh_file).extract_surface(
                 algorithm="dataset_surface"
@@ -555,10 +882,210 @@ def main() -> None:
                 targets[0],
                 geometry_dir,
                 args.teacher_profile,
+                obstacle_remesh=args.obstacle_remesh,
+                bem_elements_per_wavelength=args.bem_elements_per_wavelength,
             )
-            solver = BemSceneSolver(SimulationConfig.from_yaml(str(cfg_path)))
+            cfg = SimulationConfig.from_yaml(str(cfg_path))
             label_started = time.perf_counter()
-            response = solver.target_response(targets)
+            if args.teacher_backend == "focus_session":
+                current_surface_vertices = None
+                current_surface_faces = None
+                if focus_session is None or focus_articulation != articulation_index:
+                    if focus_session is not None:
+                        focus_session.bem = None
+                        _release_cuda_memory()
+                    base_geometry_index = articulation_index * int(manifest.get("rigid_variants_per_articulation", 1))
+                    base_geometry_dir = output_dir / "geometry" / f"{base_geometry_index:06d}"
+                    base_mesh_file = base_geometry_dir / "hand.vtk"
+                    if not base_mesh_file.is_file():
+                        raise FileNotFoundError(f"Base articulation mesh not found: {base_mesh_file}")
+                    base_mesh = pv.read(base_mesh_file).extract_surface(
+                        algorithm="dataset_surface"
+                    ).triangulate().clean()
+                    base_cfg_path = _teacher_config(
+                        base_mesh_file,
+                        base_mesh,
+                        targets[0],
+                        base_geometry_dir,
+                        args.teacher_profile,
+                        obstacle_remesh=args.obstacle_remesh,
+                        bem_elements_per_wavelength=args.bem_elements_per_wavelength,
+                    )
+                    base_cfg = SimulationConfig.from_yaml(str(base_cfg_path))
+                    focus_transducers = TransducerArray(base_cfg)
+                    focus_base_vertices, focus_base_faces = _surface_from_config(base_cfg)
+                    if args.max_bem_elements > 0 and len(focus_base_faces) > int(args.max_bem_elements):
+                        _record_skipped_articulation(
+                            output_dir,
+                            skipped_articulations,
+                            articulation_index,
+                            "max_bem_elements",
+                            geometry=geometry_index,
+                            rigid_variant=rigid_variant_index,
+                            bem_elements=int(len(focus_base_faces)),
+                            max_bem_elements=int(args.max_bem_elements),
+                        )
+                        focus_session = None
+                        focus_articulation = None
+                        focus_base_vertices = None
+                        focus_base_faces = None
+                        focus_base_native_points = None
+                        focus_transducers = None
+                        _release_cuda_memory()
+                        continue
+                    focus_base_native_points = np.asarray(base_mesh.points, dtype=np.float64)
+                    focus_session = FocusSession(
+                        focus_transducers.centers,
+                        base_cfg.specs.diameter,
+                        k=base_cfg.k0,
+                        planes=planes_from_config(base_cfg),
+                        rtol=float(base_cfg.solver.get("bem_rtol", 1e-2)),
+                    )
+                    try:
+                        focus_session.set_surface(focus_base_vertices, focus_base_faces, rigid_motion=False)
+                    except RECOVERABLE_BEM_ERRORS as exc:
+                        _record_skipped_articulation(
+                            output_dir,
+                            skipped_articulations,
+                            articulation_index,
+                            "gpu_out_of_memory" if isinstance(exc, MemoryError) else "focus_session_assemble_failed",
+                            geometry=geometry_index,
+                            rigid_variant=rigid_variant_index,
+                            bem_elements=int(len(focus_base_faces)),
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                        if focus_session is not None:
+                            focus_session.bem = None
+                        focus_session = None
+                        focus_articulation = None
+                        focus_base_vertices = None
+                        focus_base_faces = None
+                        focus_base_native_points = None
+                        focus_transducers = None
+                        _release_cuda_memory()
+                        continue
+                    focus_articulation = articulation_index
+
+                if focus_session is None or focus_transducers is None:
+                    raise RuntimeError("FocusSession was not initialized")
+                sequential_slot = 0 if args.target_mode == "trajectory" else None
+                current_surface_vertices = focus_base_vertices
+                current_surface_faces = focus_base_faces
+                if rigid_variant_index != 0:
+                    if focus_base_vertices is None or focus_base_faces is None or focus_base_native_points is None:
+                        raise RuntimeError("FocusSession base surface was not initialized")
+                    rotation, translation = _rigid_transform(
+                        focus_base_native_points,
+                        np.asarray(mesh.points, dtype=np.float64),
+                    )
+                    moved_vertices = focus_base_vertices @ rotation + translation
+                    try:
+                        focus_session.set_surface(moved_vertices, focus_base_faces, rigid_motion=True)
+                    except RECOVERABLE_BEM_ERRORS as exc:
+                        _record_skipped_articulation(
+                            output_dir,
+                            skipped_articulations,
+                            articulation_index,
+                            "gpu_out_of_memory" if isinstance(exc, MemoryError) else "focus_session_rigid_motion_failed",
+                            geometry=geometry_index,
+                            rigid_variant=rigid_variant_index,
+                            bem_elements=int(len(focus_base_faces)),
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                        if focus_session is not None:
+                            focus_session.bem = None
+                        focus_session = None
+                        focus_articulation = None
+                        _release_cuda_memory()
+                        continue
+                    current_surface_vertices = moved_vertices
+                    current_surface_faces = focus_base_faces
+
+                try:
+                    response = _response_rows_from_focus_session(
+                        focus_session,
+                        targets,
+                        focus_transducers.amplitudes,
+                        sequential_slot,
+                    )
+                except RECOVERABLE_BEM_ERRORS as exc:
+                    if current_surface_vertices is None or current_surface_faces is None:
+                        raise
+                    if isinstance(exc, MemoryError):
+                        _record_skipped_articulation(
+                            output_dir,
+                            skipped_articulations,
+                            articulation_index,
+                            "gpu_out_of_memory",
+                            geometry=geometry_index,
+                            rigid_variant=rigid_variant_index,
+                            bem_elements=int(len(current_surface_faces)),
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                        if focus_session is not None:
+                            focus_session.bem = None
+                        focus_session = None
+                        focus_articulation = None
+                        _release_cuda_memory()
+                        continue
+                    print(json.dumps({
+                        "geometry": geometry_index,
+                        "warning": "focus_session_fast_path_failed",
+                        "fallback": "focus_session_no_block_jacobi",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }), file=sys.stderr)
+                    if focus_session is not None:
+                        focus_session.bem = None
+                    focus_session = None
+                    focus_articulation = None
+                    _release_cuda_memory()
+                    try:
+                        response = _safe_focus_session_response(
+                            focus_transducers,
+                            cfg,
+                            current_surface_vertices,
+                            current_surface_faces,
+                            targets,
+                            sequential_slot,
+                        )
+                    except RECOVERABLE_BEM_ERRORS as fallback_exc:
+                        _record_skipped_articulation(
+                            output_dir,
+                            skipped_articulations,
+                            articulation_index,
+                            "focus_session_response_failed",
+                            geometry=geometry_index,
+                            rigid_variant=rigid_variant_index,
+                            bem_elements=int(len(current_surface_faces)),
+                            fast_path_error=f"{type(exc).__name__}: {exc}",
+                            fallback_error=f"{type(fallback_exc).__name__}: {fallback_exc}",
+                        )
+                        focus_session = None
+                        focus_articulation = None
+                        _release_cuda_memory()
+                        continue
+                bem_elements = int(
+                    len(current_surface_faces) if current_surface_faces is not None
+                    else (focus_session.bem.n if focus_session is not None and focus_session.bem is not None else 0)
+                )
+                transducers = focus_transducers
+            else:
+                solver = BemSceneSolver(cfg)
+                response = solver.target_response(targets)
+                bem_elements = int(solver.bem.n)
+                transducers = solver.transducers
+                if args.max_bem_elements > 0 and bem_elements > int(args.max_bem_elements):
+                    _record_skipped_articulation(
+                        output_dir,
+                        skipped_articulations,
+                        articulation_index,
+                        "max_bem_elements",
+                        geometry=geometry_index,
+                        rigid_variant=rigid_variant_index,
+                        bem_elements=int(bem_elements),
+                        max_bem_elements=int(args.max_bem_elements),
+                    )
+                    continue
             label_s = time.perf_counter() - label_started
             if response.shape != (args.targets_per_geometry, 256):
                 raise ValueError(f"Unexpected response shape {response.shape}")
@@ -568,8 +1095,8 @@ def main() -> None:
             if not (output_dir / "array_metadata.npz").is_file():
                 _atomic_npz(
                     output_dir / "array_metadata.npz",
-                    centers_m=np.asarray(solver.transducers.centers, dtype=np.float32),
-                    amplitudes=np.asarray(solver.transducers.amplitudes, dtype=np.float32),
+                    centers_m=np.asarray(transducers.centers, dtype=np.float32),
+                    amplitudes=np.asarray(transducers.amplitudes, dtype=np.float32),
                 )
             _atomic_npz(
                 sample_path,
@@ -584,11 +1111,16 @@ def main() -> None:
                 root_translation_m=np.asarray(inputs["root_translation_m"], dtype=np.float32),
                 scene_center_m=np.asarray(inputs["scene_center_m"], dtype=np.float32),
                 scene_rotation_deg=np.asarray(inputs["scene_rotation_deg"], dtype=np.float32),
+                articulation_index=np.int64(articulation_index),
+                rigid_variant_index=np.int32(rigid_variant_index),
                 target_world_m=np.asarray(targets, dtype=np.float32),
                 target_category=np.asarray(target_category, dtype=np.uint8),
                 response_real=np.asarray(response.real, dtype=np.float32),
                 response_imag=np.asarray(response.imag, dtype=np.float32),
-                bem_elements=np.int32(solver.bem.n),
+                bem_elements=np.int32(bem_elements),
+                teacher_backend=np.asarray(args.teacher_backend),
+                obstacle_remesh=np.asarray(args.obstacle_remesh),
+                bem_elements_per_wavelength=np.float32(args.bem_elements_per_wavelength),
                 preparation_seconds=np.float32(inputs["preparation_seconds"]),
                 label_seconds=np.float32(label_s),
                 geometry_seconds=np.float32(time.perf_counter() - geometry_started),
@@ -599,10 +1131,26 @@ def main() -> None:
                 "geometry": geometry_index,
                 "split": split,
                 "targets": len(targets),
-                "bem_elements": int(solver.bem.n),
+                "teacher_backend": args.teacher_backend,
+                "articulation": articulation_index,
+                "rigid_variant": rigid_variant_index,
+                "bem_elements": int(bem_elements),
                 "seconds": round(time.perf_counter() - geometry_started, 2),
                 "completed": progress["completed_geometries"],
             }))
+            geometry_s = time.perf_counter() - geometry_started
+            if args.slow_articulation_seconds > 0 and geometry_s > float(args.slow_articulation_seconds):
+                _record_skipped_articulation(
+                    output_dir,
+                    skipped_articulations,
+                    articulation_index,
+                    "slow_geometry",
+                    geometry=geometry_index,
+                    rigid_variant=rigid_variant_index,
+                    seconds=round(geometry_s, 3),
+                    slow_articulation_seconds=float(args.slow_articulation_seconds),
+                    bem_elements=int(bem_elements),
+                )
         except Exception as exc:
             failures += 1
             failure = {
@@ -617,6 +1165,10 @@ def main() -> None:
                 raise
         finally:
             _release_solver(solver)
+    finally:
+        if focus_session is not None:
+            focus_session.bem = None
+            _release_cuda_memory()
 
     progress = _write_progress(output_dir, manifest, started, failures)
     print(json.dumps(progress, indent=2))

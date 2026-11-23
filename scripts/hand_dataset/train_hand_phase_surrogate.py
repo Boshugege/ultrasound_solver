@@ -28,6 +28,8 @@ from algorithm.training.hand_phase_dataset import (
 from algorithm.training.hand_phase_surrogate import (
     AdditiveResidualBEMSurrogate,
     AdditiveResidualSurrogateConfig,
+    EmitterConditionedAdditiveResidualBEMSurrogate,
+    EmitterConditionedSurrogateConfig,
     additive_residual_surrogate_loss,
 )
 
@@ -41,7 +43,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-dir",
-        default=str(ROOT / "outputs/hand_phase_surrogate_train_v1"),
+        default=str(ROOT / "outputs/hand_phase_surrogate_train_v2"),
         help="Directory for checkpoints and metrics",
     )
     parser.add_argument("--epochs", type=int, default=20)
@@ -59,15 +61,25 @@ def parse_args() -> argparse.Namespace:
                         help="Use first N train geometries as both train and validation")
     parser.add_argument("--frequency-hz", type=float, default=40000.0)
     parser.add_argument("--sound-speed", type=float, default=343.0)
+    parser.add_argument(
+        "--architecture",
+        choices=("emitter_v2", "vector_v1"),
+        default="emitter_v2",
+        help="Surrogate architecture. emitter_v2 conditions on target-relative and emitter coordinates.",
+    )
     parser.add_argument("--geometry-latent-dim", type=int, default=256)
     parser.add_argument("--target-latent-dim", type=int, default=128)
+    parser.add_argument("--coordinate-latent-dim", type=int, default=192)
     parser.add_argument("--hidden-dim", type=int, default=512)
     parser.add_argument("--target-fourier-bands", type=int, default=8)
+    parser.add_argument("--coordinate-fourier-bands", type=int, default=8)
     parser.add_argument("--target-category-dim", type=int, default=0,
                         help="Optional sampling-category embedding dim; 0 disables target_category input")
     parser.add_argument("--geometry-blocks", type=int, default=4)
     parser.add_argument("--target-blocks", type=int, default=3)
     parser.add_argument("--decoder-blocks", type=int, default=5)
+    parser.add_argument("--emitter-chunk-size", type=int, default=64,
+                        help="Emitter chunk size for emitter_v2 decoder to control memory use")
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--residual-weight", type=float, default=1.0)
     parser.add_argument("--response-weight", type=float, default=1.0)
@@ -245,7 +257,7 @@ def _best_val_from_metrics(path: Path) -> float:
 
 
 def _run_epoch(
-    model: AdditiveResidualBEMSurrogate,
+    model: torch.nn.Module,
     loader: DataLoader,
     *,
     device: torch.device,
@@ -322,12 +334,12 @@ def _run_epoch(
 def _save_checkpoint(
     path: Path,
     *,
-    model: AdditiveResidualBEMSurrogate,
+    model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     epoch: int,
     metrics: dict,
     args: argparse.Namespace,
-    config: AdditiveResidualSurrogateConfig,
+    config: AdditiveResidualSurrogateConfig | EmitterConditionedSurrogateConfig,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -339,6 +351,7 @@ def _save_checkpoint(
             "metrics": metrics,
             "args": vars(args),
             "model_config": asdict(config),
+            "architecture": getattr(args, "architecture", "vector_v1"),
             "wave_number": model.wave_number,
         },
         temporary,
@@ -369,7 +382,7 @@ def _checkpoint_path(output_dir: Path, resume: str) -> Path:
 
 def _load_checkpoint_if_requested(
     *,
-    model: AdditiveResidualBEMSurrogate,
+    model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     output_dir: Path,
     resume: str,
@@ -446,26 +459,46 @@ def main() -> None:
             num_workers=args.num_workers,
         )
 
-    config = AdditiveResidualSurrogateConfig(
-        num_emitters=int(centers.shape[0]),
-        geometry_latent_dim=args.geometry_latent_dim,
-        target_latent_dim=args.target_latent_dim,
-        hidden_dim=args.hidden_dim,
-        target_fourier_bands=args.target_fourier_bands,
-        target_category_count=len(manifest.get("target_categories", {"uniform": 0, "near_hand": 1, "trajectory": 2})),
-        target_category_dim=args.target_category_dim,
-        geometry_blocks=args.geometry_blocks,
-        target_blocks=args.target_blocks,
-        decoder_blocks=args.decoder_blocks,
-        dropout=args.dropout,
-    )
     device = torch.device(args.device)
-    model = AdditiveResidualBEMSurrogate(
-        emitter_centers_m=centers,
-        emitter_amplitudes=amplitudes,
-        wave_number=wave_number,
-        config=config,
-    ).to(device)
+    if args.architecture == "vector_v1":
+        config = AdditiveResidualSurrogateConfig(
+            num_emitters=int(centers.shape[0]),
+            geometry_latent_dim=args.geometry_latent_dim,
+            target_latent_dim=args.target_latent_dim,
+            hidden_dim=args.hidden_dim,
+            target_fourier_bands=args.target_fourier_bands,
+            target_category_count=len(manifest.get("target_categories", {"uniform": 0, "near_hand": 1, "trajectory": 2})),
+            target_category_dim=args.target_category_dim,
+            geometry_blocks=args.geometry_blocks,
+            target_blocks=args.target_blocks,
+            decoder_blocks=args.decoder_blocks,
+            dropout=args.dropout,
+        )
+        model = AdditiveResidualBEMSurrogate(
+            emitter_centers_m=centers,
+            emitter_amplitudes=amplitudes,
+            wave_number=wave_number,
+            config=config,
+        ).to(device)
+    else:
+        config = EmitterConditionedSurrogateConfig(
+            num_emitters=int(centers.shape[0]),
+            geometry_latent_dim=args.geometry_latent_dim,
+            coordinate_latent_dim=args.coordinate_latent_dim,
+            hidden_dim=args.hidden_dim,
+            coordinate_fourier_bands=args.coordinate_fourier_bands,
+            geometry_blocks=args.geometry_blocks,
+            coordinate_blocks=args.target_blocks,
+            decoder_blocks=args.decoder_blocks,
+            emitter_chunk_size=args.emitter_chunk_size,
+            dropout=args.dropout,
+        )
+        model = EmitterConditionedAdditiveResidualBEMSurrogate(
+            emitter_centers_m=centers,
+            emitter_amplitudes=amplitudes,
+            wave_number=wave_number,
+            config=config,
+        ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     start_epoch, resumed_checkpoint = _load_checkpoint_if_requested(
@@ -481,6 +514,7 @@ def main() -> None:
 
     run_config = {
         "args": vars(args),
+        "architecture": args.architecture,
         "model_config": asdict(config),
         "dataset_manifest": manifest,
         "train_geometries": len(train_loader.dataset),

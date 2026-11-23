@@ -80,7 +80,8 @@ def self_hypersingular(tri, k: float, angular=16, radial=8, xp=np):
     return total / (4.0 * np.pi)
 
 
-HALF_SCALE = 1024.0  # matrix entries are O(1); keeps small entries out of float16 subnormals
+HALF_SCALE = 1024.0  # preferred scale; large BEM blocks may be lowered to avoid fp16 matmul overflow
+HALF_MAX_ABS = 1024.0
 
 
 @dataclass
@@ -148,7 +149,14 @@ class BlockJacobi:
         D = cp.where(mask, D, 0)
         D[:, cp.arange(width), cp.arange(width)] += cp.where(valid, 0, 1).astype(D.dtype)
         self.blocks = D.astype(cp.complex64)
-        self.inverses = cp.linalg.inv(D).astype(cp.complex64)
+        inverses = cp.linalg.inv(D)
+        if not bool(cp.isfinite(inverses).all().get()):
+            regularized = D.copy()
+            regularized[:, cp.arange(width), cp.arange(width)] += cp.where(valid, 1.0e-6, 0).astype(D.dtype)
+            inverses = cp.linalg.inv(regularized)
+            if not bool(cp.isfinite(inverses).all().get()):
+                raise FloatingPointError("BlockJacobi inverse contains NaN or Inf")
+        self.inverses = inverses.astype(cp.complex64)
         self.n = n
 
     def _multiply(self, matrices, v):
@@ -179,6 +187,7 @@ class RigidBEM:
         # GMRES: half the memory traffic per product (for rtol >= 1e-3).
         self.half_precision = half_precision
         self._half = None
+        self._half_scale = HALF_SCALE
         self._assembled = False
         self.planes = tuple(planes)
         self.images = image_group(self.planes)
@@ -226,12 +235,40 @@ class RigidBEM:
         started = time.perf_counter()
         half = HALF_SCALE if self.half_precision else None
         previous = self._half if half else getattr(self, "_buffer", None)
+        half_scales = (HALF_SCALE, 256.0, 64.0, 16.0, 4.0, 1.0)
+
+        def safe_half(parts):
+            if not bool(cp.isfinite(parts[0]).all().get() and cp.isfinite(parts[1]).all().get()):
+                return False
+            max_abs = max(float(cp.max(cp.abs(parts[0])).get()), float(cp.max(cp.abs(parts[1])).get()))
+            return max_abs <= HALF_MAX_ABS
+
+        def store_half_from_full(matrix):
+            for scale in half_scales:
+                parts = ((matrix.real * scale).astype(cp.float16),
+                         (matrix.imag * scale).astype(cp.float16))
+                if safe_half(parts):
+                    self._half_scale = scale
+                    return parts
+            raise FloatingPointError("Half-precision BEM matrix contains NaN or Inf at all scales")
+
+        def assemble_half_image(base, reuse):
+            out = reuse
+            for scale in half_scales:
+                parts = kernels.assemble(self.device, self.k, self.alpha, self.hself, self.images, 1,
+                                         base=base, out=out, half_scale=scale)
+                if safe_half(parts):
+                    self._half_scale = scale
+                    return parts
+                out = parts
+            raise FloatingPointError("Half-precision BEM image matrix contains NaN or Inf at all scales")
+
         if self.n == 0:
             self.A, self._half = cp.zeros((0, 0), dtype=cp.complex64), None
         elif len(self.images[0]) == 1:
             self.A = kernels.assemble(self.device, self.k, self.alpha, self.hself, self.images)
             if half:  # free space: keep A (preconditioner) and add the float16 copy
-                self._half = ((self.A.real * half).astype(cp.float16), (self.A.imag * half).astype(cp.float16))
+                self._half = store_half_from_full(self.A)
         else:
             if self.A_obstacle is None:
                 self.A_obstacle = kernels.assemble(self.device, self.k, self.alpha, self.hself,
@@ -240,8 +277,7 @@ class RigidBEM:
             reuse = previous if shape == self.A_obstacle.shape else None
             if half:
                 self.A = None
-                self._half = kernels.assemble(self.device, self.k, self.alpha, self.hself, self.images, 1,
-                                              base=self.A_obstacle, out=reuse, half_scale=half)
+                self._half = assemble_half_image(self.A_obstacle, reuse)
             else:
                 self.A = self._buffer = kernels.assemble(self.device, self.k, self.alpha, self.hself,
                                                          self.images, 1, base=self.A_obstacle, out=reuse)
@@ -262,7 +298,7 @@ class RigidBEM:
         X = cp.stack([v.real, v.imag], axis=1).astype(cp.float16)
         P, Q = real @ X, imag @ X
         return ((P[:, 0].astype(cp.float32) - Q[:, 1]) + 1j * (P[:, 1].astype(cp.float32) + Q[:, 0])) \
-            .astype(cp.complex64) / HALF_SCALE
+            .astype(cp.complex64) / self._half_scale
 
     # ---- incident fields -------------------------------------------------
     def _green_and_gradient(self, x, sources, weights):
@@ -303,6 +339,8 @@ class RigidBEM:
         if not self._assembled:
             self.assemble()
         product = self.apply
+        def finite(value):
+            return bool(cp.isfinite(value).all().get())
         cp.cuda.Stream.null.synchronize()
         started = time.perf_counter()
         P = self.preconditioner
@@ -311,7 +349,16 @@ class RigidBEM:
                            maxiter=maxiter, xp=cp, check_every=check_every)
             solution = result.solution
         else:  # right preconditioning: A P^-1 y = b, x = P^-1 y
-            result = gmres(lambda y: product(P.solve(y)), b, x0=None if x0 is None else P.apply(x0),
+            def preconditioned_product(y):
+                z = P.solve(y)
+                if not finite(z):
+                    raise FloatingPointError("BlockJacobi solve output contains NaN or Inf")
+                az = product(z)
+                if not finite(az):
+                    raise FloatingPointError("BEM matrix product after BlockJacobi contains NaN or Inf")
+                return az
+
+            result = gmres(preconditioned_product, b, x0=None if x0 is None else P.apply(x0),
                            rtol=rtol, restart=restart, maxiter=maxiter, xp=cp, check_every=check_every)
             solution = P.solve(result.solution)
         cp.cuda.Stream.null.synchronize()

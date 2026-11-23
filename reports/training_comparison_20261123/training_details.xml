@@ -1,0 +1,58 @@
+<h1>一、无手预训练＋手部残差</h1>
+<h2>无手基座 H₀：训练与验收</h2>
+<p>先学习没有手部障碍物时的完整复响应，再冻结H₀用于有手训练。基座采用解析传播载波exp(ikr)/r乘神经复包络，包含真实孔径与底部挡板效应，共8,834个参数。物理配置为256阵元、40 kHz、声速343 m/s、孔径直径9.8 mm、z=0刚性挡板，发射振幅固定。</p>
+<table><thead><tr><th><p>训练项</p></th><th><p>设置与结果</p></th></tr></thead><tbody>
+<tr><td><p>数据</p></td><td><p>20,000训练目标；验证、普通测试、空间留出测试各2,000目标</p></td></tr>
+<tr><td><p>优化</p></td><td><p>复响应NMSE；Adam初始学习率0.001；每epoch 32步×32目标</p></td></tr>
+<tr><td><p>停止</p></td><td><p>第110轮同时满足质量与验证稳定性条件；best=110，共3,520次更新</p></td></tr>
+<tr><td><p>质量门槛</p></td><td><p>NMSE≤0.001；平均eta≥99%；eta第5百分位≥98%；最差eta≥95%；幅值NRMSE≤0.03</p></td></tr>
+</tbody></table>
+<table><thead><tr><th><p>无手评估集</p></th><th><p>NMSE</p></th><th><p>平均eta</p></th><th><p>eta第5百分位</p></th></tr></thead><tbody>
+<tr><td><p>验证</p></td><td><p>1.4066×10⁻⁵</p></td><td><p>99.9944%</p></td><td><p>99.9701%</p></td></tr>
+<tr><td><p>普通独立测试</p></td><td><p>1.4276×10⁻⁵</p></td><td><p>99.9943%</p></td><td><p>99.9701%</p></td></tr>
+<tr><td><p>空间留出测试</p></td><td><p>7.2617×10⁻⁶</p></td><td><p>99.9996%</p></td><td><p>99.9995%</p></td></tr>
+</tbody></table>
+<p>三组均通过无手质量门槛。这证明基座能准确预测本配置下的无手响应，不能直接外推为有手聚焦精度。</p>
+<img path="@./reports/training_comparison_20261123/assets/no_hand_training.png" width="820" caption="无手H₀训练曲线：第110轮达到精度与稳定性条件"/>
+<h2>冻结 H₀ 后的有手训练</h2>
+<p>模型为H=H₀＋ΔHhand，新增62,994个可训练参数；使用MANO全局参数与目标/阵元坐标编码手部残差，H₀逐位保持不变。训练2,167场景，验证257场景；每epoch 64步，每步8场景×4目标。两轮均使用AdamW，初始学习率3×10⁻⁴、weight decay 10⁻⁴。</p>
+<table><thead><tr><th><p>训练轮次</p></th><th><p>损失</p></th><th><p>最佳/停止epoch</p></th><th><p>监控NMSE</p></th><th><p>监控eta</p></th></tr></thead><tbody>
+<tr><td><p>第一轮</p></td><td><p>complex NMSE</p></td><td><p>45 / 105</p></td><td><p>0.42136</p></td><td><p>63.9844%</p></td></tr>
+<tr><td><p>第二轮</p></td><td><p>complex NMSE＋(1−eta)</p></td><td><p>40 / 55</p></td><td><p>0.46360</p></td><td><p>65.0011%</p></td></tr>
+</tbody></table>
+<p>两轮均停止于验证平台。第二轮从第一轮最佳权重继续训练，不能视作完全等预算的损失消融。监控范围为257×16=4,112目标，H₀监控eta为64.9840%；最终完整验证使用257×128=32,896目标。</p>
+<img path="@./reports/training_comparison_20261123/assets/staged_nmse_training.png" width="820" caption="冻结H₀＋手部残差：第一轮，仅优化复响应NMSE"/>
+<img path="@./reports/training_comparison_20261123/assets/staged_focus_training.png" width="820" caption="第二轮加入聚焦损失：验证效率仍接近H₀基线"/>
+<p>最终选定第二轮第40轮模型：完整验证NMSE 0.45993、平均eta 65.0967%、第5百分位19.7813%。仅H₀的平均eta为65.0813%，加入手部残差只提高0.0154个百分点，未形成有效聚焦收益。当前表格中的“无手预训练＋手部残差”指这条冻结基座路线。</p>
+<h1>二、几何版本 Surface–Ray v3</h1>
+<h2>结构与训练设置</h2>
+<p>模型为H=H₀＋ΔHray＋ΔHsurface；冻结同一8,834参数基座，训练97,236个参数。表面分支读取512个面积采样点、朝外法线，经两层局部图编码预测表面密度，并用包含挡板镜像的Green法向导数积分；声路分支读取48个路径中点的SDF，构造软占据及Fresnel特征，预测复响应修正。</p>
+<table><thead><tr><th><p>训练项</p></th><th><p>设置与结果</p></th></tr></thead><tbody>
+<tr><td><p>数据</p></td><td><p>2,167训练场景/152 articulation；257验证场景/17 articulation/6个手型来源</p></td></tr>
+<tr><td><p>每epoch</p></td><td><p>64次随机更新，每步2场景×8目标；每目标全部256阵元</p></td></tr>
+<tr><td><p>优化</p></td><td><p>complex NMSE＋(1−eta)；AdamW初始lr=3×10⁻⁴，weight decay=10⁻⁴，梯度裁剪5</p></td></tr>
+<tr><td><p>选模监控</p></td><td><p>65场景×16目标，覆盖全部17个验证articulation；最大eta且NMSE不差于H₀</p></td></tr>
+<tr><td><p>停止与最佳模型</p></td><td><p>第155轮验证平台停止；best=115；共9,920次更新</p></td></tr>
+<tr><td><p>资源</p></td><td><p>训练循环约16.64分钟；峰值GPU张量分配1619.75 MiB；H₀参数逐位未变</p></td></tr>
+</tbody></table>
+<p>平台规则：至少40轮后，连续8次验证没有让(1−eta)相对改善0.2%即停止。学习率随平台降低；每个epoch是随机更新预算，不是完整数据遍历。平台停止不等于达到95%平均效率目标。显存数据是GPU张量分配，不是进程总显存。</p>
+<img path="@./reports/training_comparison_20261123/assets/surface_v3_training.png" width="820" caption="Surface–Ray v3完整155轮曲线：前期明显改善，后期缓慢提升并进入平台；最佳第115轮"/>
+<h2>完整验证结果与收益来源</h2>
+<table><thead><tr><th><p>指标：32,896验证目标</p></th><th><p>仅H₀</p></th><th><p>几何v3</p></th></tr></thead><tbody>
+<tr><td><p>复响应NMSE</p></td><td><p>0.65723</p></td><td><p>0.30264</p></td></tr>
+<tr><td><p>平均eta</p></td><td><p>65.0813%</p></td><td><p>69.0066%</p></td></tr>
+<tr><td><p>eta第5百分位</p></td><td><p>19.8672%</p></td><td><p>26.9530%</p></td></tr>
+<tr><td><p>最差eta</p></td><td><p>0.2287%</p></td><td><p>0.6030%</p></td></tr>
+<tr><td><p>幅值NRMSE</p></td><td><p>0.42437</p></td><td><p>0.36643</p></td></tr>
+<tr><td><p>幅值加权相位MAE</p></td><td><p>28.5466°</p></td><td><p>25.6066°</p></td></tr>
+</tbody></table>
+<p>相对仅H₀，完整验证平均eta提高3.9253个百分点；相对“无手预训练＋手部残差”提高3.91个百分点。17个articulation中15个平均改善，6个手型来源的分组均值均改善，71.09%的目标改善。选模监控最佳eta为70.68%，完整验证为69.01%，不能混用。</p>
+<img path="@./reports/training_comparison_20261123/assets/surface_v3_validation.png" width="820" caption="v3完整验证诊断：逐articulation效率增益与所有目标的效率分布"/>
+<table><thead><tr><th><p>固定权重分支诊断：监控集</p></th><th><p>平均eta</p></th></tr></thead><tbody>
+<tr><td><p>完整模型</p></td><td><p>70.6800%</p></td></tr>
+<tr><td><p>H₀＋表面积分</p></td><td><p>65.7771%</p></td></tr>
+<tr><td><p>H₀＋声路修正</p></td><td><p>70.5438%</p></td></tr>
+<tr><td><p>将声路SDF设为远离手部的正值</p></td><td><p>65.7789%</p></td></tr>
+</tbody></table>
+<p>当前收益主要依赖声路几何信息，表面积分分支额外贡献较小。这是关闭分支的诊断，不是独立训练消融；声路分支仍使用表面编码的全局特征。固定权重更换表面采样为512/1024/2048点时，监控平均eta约70.74%/70.73%/70.79%，整体变化不超过0.11个百分点，但不能据此宣称表面积分收敛。</p>
+<p><b>当前边界：</b>v3仍未达到95%平均效率目标，最差目标效率仅0.60%。本轮结果属于开发验证，旧测试此前已被查看，新手型/姿态独立验收尚未完成；表面积分分辨率与S=96声路对照也仍需验证。</p>

@@ -182,7 +182,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="运行 SonicSurface 相位控制服务。")
     parser.add_argument("--config", required=True, help="SonicSurface YAML 配置")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=8769)
     parser.add_argument(
         "--live",
         action="store_true",
