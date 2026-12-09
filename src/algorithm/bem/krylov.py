@@ -34,35 +34,29 @@ def _least_squares(H, beta):
     return y, float(np.linalg.norm(rhs - H @ y))
 
 
-def _finite(xp, value) -> bool:
-    finite = xp.isfinite(value).all()
-    return bool(finite.get() if hasattr(finite, "get") else finite)
-
-
 def gmres(apply_a, b, x0=None, rtol=1e-5, restart=100, maxiter=500, xp=np, check_every=1):
     """Solve ``A x = b`` to ``||b - A x|| <= rtol ||b||`` (true residual checked at
-    every restart); ``iterations`` counts matrix-vector products in the Arnoldi loop."""
-    if not _finite(xp, b):
-        raise FloatingPointError("GMRES right-hand side contains NaN or Inf")
+    every restart); ``iterations`` counts matrix-vector products in the Arnoldi loop.
+
+    NaN or Inf anywhere in a product raises ``FloatingPointError`` without extra
+    device synchronisations: such a value reaches the residual norm (read on the host
+    at every restart) or the Hessenberg matrix (read on the host every
+    ``check_every`` steps), whichever comes first."""
     b_norm = float(xp.linalg.norm(b))
     if not np.isfinite(b_norm):
-        raise FloatingPointError("GMRES right-hand-side norm is NaN or Inf")
+        raise FloatingPointError("GMRES right-hand side contains NaN or Inf")
     if b_norm == 0.0:
         return KrylovResult(xp.zeros_like(b), True, 0)
     x = xp.zeros_like(b) if x0 is None else x0.copy()
-    if not _finite(xp, x):
-        raise FloatingPointError("GMRES initial guess contains NaN or Inf")
     total = 0
+    zero_start = x0 is None  # the first residual is b itself: no product with x = 0
     while True:
-        ax = apply_a(x)
-        if not _finite(xp, ax):
-            raise FloatingPointError("GMRES operator product contains NaN or Inf")
-        r = b - ax
-        if not _finite(xp, r):
-            raise FloatingPointError("GMRES residual contains NaN or Inf")
+        r = b if zero_start else b - apply_a(x)
+        zero_start = False
         beta = float(xp.linalg.norm(r))
         if not np.isfinite(beta):
-            raise FloatingPointError("GMRES residual norm is NaN or Inf")
+            raise FloatingPointError("GMRES residual contains NaN or Inf "
+                                     "(initial guess or operator product)")
         if beta <= rtol * b_norm or total >= maxiter:
             return KrylovResult(x, beta <= rtol * b_norm, total)
         m = min(restart, maxiter - total)
@@ -72,23 +66,13 @@ def gmres(apply_a, b, x0=None, rtol=1e-5, restart=100, maxiter=500, xp=np, check
         steps, y = 0, None
         for j in range(m):
             w = apply_a(V[j])
-            if not _finite(xp, w):
-                raise FloatingPointError("GMRES Arnoldi product contains NaN or Inf")
             # Classical Gram-Schmidt applied twice: stable and GPU friendly.
             basis = V[: j + 1]
             h = (w.conj() @ basis.T).conj()  # V^H w without materialising conj(V)
-            if not _finite(xp, h):
-                raise FloatingPointError("GMRES Arnoldi projection contains NaN or Inf")
             w = w - basis.T @ h
             correction = (w.conj() @ basis.T).conj()
-            if not _finite(xp, correction):
-                raise FloatingPointError("GMRES reorthogonalization projection contains NaN or Inf")
             w = w - basis.T @ correction
-            if not _finite(xp, w):
-                raise FloatingPointError("GMRES orthogonalized vector contains NaN or Inf")
-            norm = xp.linalg.norm(w)
-            if not _finite(xp, norm):
-                raise FloatingPointError("GMRES basis norm is NaN or Inf")
+            norm = xp.linalg.norm(w)  # NaN here is caught in the host copy of H
             H[: j + 1, j] = h + correction
             H[j + 1, j] = norm
             V[j + 1] = w / xp.where(norm > 0, norm, 1)

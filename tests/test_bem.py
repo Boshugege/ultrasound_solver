@@ -103,6 +103,213 @@ class ReflectorMeshTests(unittest.TestCase):
         self.assertGreater(len(faces), 0)
 
 
+class GmresTests(unittest.TestCase):
+    """The NumPy path of the same GMRES the GPU uses."""
+
+    @staticmethod
+    def system(n=40, seed=3):
+        rng = np.random.default_rng(seed)
+        A = np.eye(n) * 4 + rng.standard_normal((n, n)) / np.sqrt(n) \
+            + 1j * rng.standard_normal((n, n)) / np.sqrt(n)
+        b = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+        return A, b
+
+    def test_nan_from_the_operator_is_detected_on_the_host(self):
+        from algorithm.bem.krylov import gmres
+
+        A, b = self.system()
+        calls = {"n": 0}
+
+        def broken(v):
+            calls["n"] += 1
+            out = A @ v
+            if calls["n"] == 3:
+                out[5] = np.nan
+            return out
+
+        with self.assertRaises(FloatingPointError):
+            gmres(broken, b, rtol=1e-12)
+        with self.assertRaises(FloatingPointError):  # NaN in the warm start
+            gmres(lambda v: A @ v, b, x0=np.full_like(b, np.nan))
+
+    def test_zero_start_needs_no_product_for_the_first_residual(self):
+        from algorithm.bem.krylov import gmres
+
+        A, b = self.system()
+        calls = {"n": 0}
+
+        def counted(v):
+            calls["n"] += 1
+            return A @ v
+
+        result = gmres(counted, b, rtol=1e-8)
+        self.assertTrue(result.converged)
+        self.assertLess(np.linalg.norm(A @ result.solution - b) / np.linalg.norm(b), 1e-8)
+        # Arnoldi products plus the one true-residual check after convergence
+        self.assertEqual(calls["n"], result.iterations + 1)
+
+    def test_no_finite_checks_on_the_device_arrays(self):
+        """Each isfinite on a device array is a synchronisation; GMRES must not make any
+        (NaN/Inf reach the host copies of the residual norm and H instead)."""
+        from algorithm.bem.krylov import gmres
+
+        class CountingXp:
+            def __init__(self):
+                self.isfinite_calls = 0
+
+            def isfinite(self, value):
+                self.isfinite_calls += 1
+                return np.isfinite(value)
+
+            def __getattr__(self, name):
+                return getattr(np, name)
+
+        A, b = self.system()
+        xp = CountingXp()
+        for x0 in (None, np.zeros_like(b)):
+            result = gmres(lambda v: A @ v, b, x0=x0, rtol=1e-8, restart=7, xp=xp)
+            self.assertTrue(result.converged)
+        self.assertEqual(xp.isfinite_calls, 0)
+
+
+@unittest.skipUnless(GPU, "cupy not installed")
+class HalfPrecisionTests(unittest.TestCase):
+    """float16 storage: scale chosen once per shape, overflow handled on the error path."""
+
+    def bem(self):
+        from algorithm.bem.solver import RigidBEM, icosphere
+
+        vertices, faces = icosphere(0.008, 3, center=(0.0, 0.0, 0.03))
+        return RigidBEM(vertices, faces, k=K, block_size=128, half_precision=True), vertices, faces
+
+    def rhs(self, bem):
+        return bem.incident_on_surface(lambda x: bem.point_source(x, np.array([0.004, -0.003, 0.012])))
+
+    def reference(self, vertices, faces):
+        from algorithm.bem.solver import RigidBEM
+
+        bem = RigidBEM(vertices, faces, k=K, half_precision=False)
+        u, info = bem.solve(self.rhs(bem), rtol=1e-6)
+        self.assertTrue(info.converged)
+        return u
+
+    def test_scale_is_chosen_once_under_rigid_motion(self):
+        import cupy as cp
+        from algorithm.bem import solver as module
+
+        calls = {"scale": 0, "isfinite": 0}
+        original, isfinite = module.half_scale_for, cp.isfinite
+
+        def counted(block):
+            calls["scale"] += 1
+            return original(block)
+
+        def counted_isfinite(*args, **kwargs):
+            calls["isfinite"] += 1
+            return isfinite(*args, **kwargs)
+
+        module.half_scale_for = counted
+        try:
+            bem, vertices, faces = self.bem()
+            bem.assemble()
+            peak = float(cp.abs(bem.A_obstacle).max())
+            scale = module.HALF_SCALE
+            while scale > 1 and peak * scale > module.HALF_MAX_ABS:
+                scale /= 4
+            self.assertEqual(bem._half_scale, scale)
+            cp.isfinite = counted_isfinite
+            # rigid motion with a z component, so the image block changes: no scan of the matrix
+            # (no half_scale_for, no isfinite) in the frames or the solve
+            shift = np.array([0.001, 0.0, 0.0015])
+            for step in range(1, 4):
+                bem.update_geometry(vertices + step * shift, faces, reuse_shape=True)
+                bem.assemble()
+            u, info = bem.solve(self.rhs(bem), rtol=1e-3)
+            cp.isfinite = isfinite
+            self.assertEqual(calls, {"scale": 1, "isfinite": 0})
+            self.assertTrue(info.converged)
+            exact = self.reference(vertices + 3 * shift, faces)
+            self.assertLess(float(cp.linalg.norm(u - exact) / cp.linalg.norm(exact)), 1e-2)
+            self.assertEqual(bem.half_rescales, 0)
+        finally:
+            module.half_scale_for, cp.isfinite = original, isfinite
+
+    def test_overflowing_product_is_rescaled_and_solved_again(self):
+        import cupy as cp
+
+        bem, vertices, faces = self.bem()
+        bem.assemble()
+        scale = bem._half_scale
+        product, calls = bem.apply, {"n": 0}
+
+        def overflow_once(v):
+            calls["n"] += 1
+            out = product(v)
+            return out * cp.inf if calls["n"] == 1 else out
+
+        bem.apply = overflow_once
+        u, info = bem.solve(self.rhs(bem), rtol=1e-3)
+        self.assertTrue(info.converged)
+        self.assertEqual(bem.half_rescales, 1)
+        self.assertEqual(bem._half_scale, scale / 16)
+        exact = self.reference(vertices, faces)
+        self.assertLess(float(cp.linalg.norm(u - exact) / cp.linalg.norm(exact)), 1e-2)
+
+    def test_large_right_hand_side_does_not_overflow(self):
+        """A right-hand side far beyond float16 range: the products are normalised, so the
+        solve needs no rescale and matches the reference."""
+        import cupy as cp
+
+        bem, vertices, faces = self.bem()
+        u, info = bem.solve(1e6 * self.rhs(bem), rtol=1e-3)
+        self.assertTrue(info.converged)
+        self.assertEqual(bem.half_rescales, 0)
+        exact = 1e6 * self.reference(vertices, faces)
+        self.assertLess(float(cp.linalg.norm(u - exact) / cp.linalg.norm(exact)), 1e-2)
+        x0 = 1.01 * exact.astype(cp.complex64)  # a warm start of the same size
+        u, info = bem.solve(1e6 * self.rhs(bem), x0=x0, rtol=1e-3)
+        self.assertTrue(info.converged)
+        self.assertEqual(bem.half_rescales, 0)
+
+    def test_non_finite_inputs_never_rescale_the_matrix(self):
+        import cupy as cp
+
+        bem, _, _ = self.bem()
+        bem.assemble()
+        scale, b = bem._half_scale, self.rhs(bem)
+        bad = b.copy()
+        bad[3] = cp.nan
+        for args in ((bad, None), (b, cp.full_like(b, cp.nan))):
+            with self.assertRaises(FloatingPointError):
+                bem.solve(*args, rtol=1e-3)
+            self.assertEqual((bem.half_rescales, bem._half_scale), (0, scale))
+
+    def test_failed_retries_restore_the_original_scale(self):
+        import cupy as cp
+
+        bem, vertices, faces = self.bem()
+        bem.assemble()
+        scale, product = bem._half_scale, bem.apply
+        bem.apply = lambda v: product(v) * cp.inf  # every product overflows
+        with self.assertRaises(FloatingPointError):
+            bem.solve(self.rhs(bem), rtol=1e-3)
+        self.assertEqual(bem.half_rescales, 2)
+        self.assertEqual(bem._half_scale, scale)  # restored; the matrix is re-assembled at it
+        del bem.apply
+        u, info = bem.solve(self.rhs(bem), rtol=1e-3)
+        self.assertTrue(info.converged)
+        exact = self.reference(vertices, faces)
+        self.assertLess(float(cp.linalg.norm(u - exact) / cp.linalg.norm(exact)), 1e-2)
+
+    def test_non_finite_matrix_raises_a_clear_error(self):
+        bem, _, _ = self.bem()
+        bem.assemble()
+        bem._half[0][0, 0] = float("nan")
+        with self.assertRaisesRegex(FloatingPointError, "float16 matrix"):
+            bem.solve(self.rhs(bem), rtol=1e-3)
+        self.assertEqual(bem.half_rescales, 0)
+
+
 @unittest.skipUnless(GPU, "cupy not installed")
 class AccuracyTests(unittest.TestCase):
     def test_rigid_sphere_matches_series(self):

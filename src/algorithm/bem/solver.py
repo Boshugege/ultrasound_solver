@@ -81,7 +81,36 @@ def self_hypersingular(tri, k: float, angular=16, radial=8, xp=np):
 
 
 HALF_SCALE = 1024.0  # preferred scale; large BEM blocks may be lowered to avoid fp16 matmul overflow
-HALF_MAX_ABS = 1024.0
+HALF_MAX_ABS = 1024.0  # largest |entry| * scale kept: 64x headroom below float16's 65504
+HALF_RETRIES = 2  # a float16 product that still overflows: rescale by 1/16 and solve again
+
+# max |entry| of a complex64 matrix in one pass (no n x n temporary); NaN/Inf give +inf
+_peak_abs = cp.ReductionKernel(
+    "T value", "float32 peak", "isfinite(abs(value)) ? (float)abs(value) : __int_as_float(2139095040)",
+    "max(a, b)", "peak = a", "0",
+    "bem_peak_abs")
+
+
+# float16 copy of complex columns divided by their peak |entry| (NaN if the peak is not
+# finite, so NaN/Inf in the input still reach the product), written into two outputs
+_half_columns = cp.ElementwiseKernel(
+    "T vec, float32 vpeak", "float16 hre, float16 him",
+    "float s = isfinite(vpeak) ? (vpeak > 0 ? 1.0f / vpeak : 1.0f) : __int_as_float(2143289344);"
+    "hre = float16(vec.real() * s); him = float16(vec.imag() * s);",
+    "bem_half_columns")
+
+
+def half_scale_for(block):
+    """Float16 storage scale for a matrix block: the largest of HALF_SCALE, HALF_SCALE/4, ...
+    with max|entry| * scale <= HALF_MAX_ABS (the same ladder the per-frame check used).
+    One reduction and one synchronisation; call it only when the block changes."""
+    peak = float(_peak_abs(block))
+    if not np.isfinite(peak):
+        raise FloatingPointError("BEM matrix contains NaN or Inf (degenerate surface elements?)")
+    scale = HALF_SCALE
+    while scale > 1.0 and peak * scale > HALF_MAX_ABS:
+        scale /= 4.0
+    return scale
 
 
 @dataclass
@@ -188,6 +217,7 @@ class RigidBEM:
         self.half_precision = half_precision
         self._half = None
         self._half_scale = HALF_SCALE
+        self.half_rescales = 0  # times a solve had to lower the float16 scale (overflow)
         self._assembled = False
         self.planes = tuple(planes)
         self.images = image_group(self.planes)
@@ -233,51 +263,28 @@ class RigidBEM:
         written on top of the body's own block in one pass)."""
         cp.cuda.Stream.null.synchronize()
         started = time.perf_counter()
-        half = HALF_SCALE if self.half_precision else None
+        half = self.half_precision
         previous = self._half if half else getattr(self, "_buffer", None)
-        half_scales = (HALF_SCALE, 256.0, 64.0, 16.0, 4.0, 1.0)
-
-        def safe_half(parts):
-            if not bool(cp.isfinite(parts[0]).all().get() and cp.isfinite(parts[1]).all().get()):
-                return False
-            max_abs = max(float(cp.max(cp.abs(parts[0])).get()), float(cp.max(cp.abs(parts[1])).get()))
-            return max_abs <= HALF_MAX_ABS
-
-        def store_half_from_full(matrix):
-            for scale in half_scales:
-                parts = ((matrix.real * scale).astype(cp.float16),
-                         (matrix.imag * scale).astype(cp.float16))
-                if safe_half(parts):
-                    self._half_scale = scale
-                    return parts
-            raise FloatingPointError("Half-precision BEM matrix contains NaN or Inf at all scales")
-
-        def assemble_half_image(base, reuse):
-            out = reuse
-            for scale in half_scales:
-                parts = kernels.assemble(self.device, self.k, self.alpha, self.hself, self.images, 1,
-                                         base=base, out=out, half_scale=scale)
-                if safe_half(parts):
-                    self._half_scale = scale
-                    return parts
-                out = parts
-            raise FloatingPointError("Half-precision BEM image matrix contains NaN or Inf at all scales")
-
         if self.n == 0:
             self.A, self._half = cp.zeros((0, 0), dtype=cp.complex64), None
         elif len(self.images[0]) == 1:
             self.A = kernels.assemble(self.device, self.k, self.alpha, self.hself, self.images)
             if half:  # free space: keep A (preconditioner) and add the float16 copy
-                self._half = store_half_from_full(self.A)
+                self._half_scale = half_scale_for(self.A)
+                self._half = ((self.A.real * self._half_scale).astype(cp.float16),
+                              (self.A.imag * self._half_scale).astype(cp.float16))
         else:
             if self.A_obstacle is None:
                 self.A_obstacle = kernels.assemble(self.device, self.k, self.alpha, self.hself,
                                                    self.images, 0, 1)
+                if half:  # once per shape: rigid motion keeps the body's block and the scale
+                    self._half_scale = half_scale_for(self.A_obstacle)
             shape = None if previous is None else (previous[0] if half else previous).shape
             reuse = previous if shape == self.A_obstacle.shape else None
             if half:
                 self.A = None
-                self._half = assemble_half_image(self.A_obstacle, reuse)
+                self._half = kernels.assemble(self.device, self.k, self.alpha, self.hself, self.images, 1,
+                                              base=self.A_obstacle, out=reuse, half_scale=self._half_scale)
             else:
                 self.A = self._buffer = kernels.assemble(self.device, self.k, self.alpha, self.hself,
                                                          self.images, 1, base=self.A_obstacle, out=reuse)
@@ -291,14 +298,23 @@ class RigidBEM:
         return self.A
 
     def apply(self, v):
-        """Product with the Burton-Miller matrix (float16 storage if enabled)."""
+        """Product with the Burton-Miller matrix (float16 storage if enabled). With float16
+        the vector is divided by its largest |entry| before the cast and the product is
+        multiplied back: a warm start or the restart residual carries the size of the
+        right-hand side, which would otherwise overflow float16 (Krylov vectors are unit)."""
         if self._half is None:
             return self.A @ v
         real, imag = self._half
-        X = cp.stack([v.real, v.imag], axis=1).astype(cp.float16)
+        columns = v.reshape(v.shape[0], -1)  # a vector, or the columns of (n, K)
+        K = columns.shape[1]
+        peak = _peak_abs(columns, axis=0)  # per column, on the device (no synchronisation)
+        X = cp.empty((columns.shape[0], 2 * K), dtype=cp.float16)
+        _half_columns(columns, peak, X[:, :K], X[:, K:])
         P, Q = real @ X, imag @ X
-        return ((P[:, 0].astype(cp.float32) - Q[:, 1]) + 1j * (P[:, 1].astype(cp.float32) + Q[:, 0])) \
-            .astype(cp.complex64) / self._half_scale
+        out = ((P[:, :K].astype(cp.float32) - Q[:, K:]) + 1j * (P[:, K:].astype(cp.float32) + Q[:, :K])) \
+            .astype(cp.complex64)
+        out *= peak / self._half_scale
+        return out.reshape(v.shape)
 
     # ---- incident fields -------------------------------------------------
     def _green_and_gradient(self, x, sources, weights):
@@ -336,33 +352,67 @@ class RigidBEM:
 
     # ---- solve and evaluate ---------------------------------------------
     def solve(self, b, x0=None, rtol=1e-5, restart=100, maxiter=500, check_every=1):
+        """GMRES solve. NaN or Inf in any product surfaces from GMRES as FloatingPointError
+        (no per-step device checks); see ``_with_half_fallback`` for float16 storage."""
         if not self._assembled:
             self.assemble()
-        product = self.apply
-        def finite(value):
-            return bool(cp.isfinite(value).all().get())
         cp.cuda.Stream.null.synchronize()
         started = time.perf_counter()
-        P = self.preconditioner
-        if P is None:
-            result = gmres(product, b, x0=x0, rtol=rtol, restart=restart,
-                           maxiter=maxiter, xp=cp, check_every=check_every)
-            solution = result.solution
-        else:  # right preconditioning: A P^-1 y = b, x = P^-1 y
-            def preconditioned_product(y):
-                z = P.solve(y)
-                if not finite(z):
-                    raise FloatingPointError("BlockJacobi solve output contains NaN or Inf")
-                az = product(z)
-                if not finite(az):
-                    raise FloatingPointError("BEM matrix product after BlockJacobi contains NaN or Inf")
-                return az
-
-            result = gmres(preconditioned_product, b, x0=None if x0 is None else P.apply(x0),
-                           rtol=rtol, restart=restart, maxiter=maxiter, xp=cp, check_every=check_every)
-            solution = P.solve(result.solution)
+        result, solution = self._with_half_fallback(
+            lambda: self._gmres(b, x0, rtol, restart, maxiter, check_every), b, x0)
         cp.cuda.Stream.null.synchronize()
         return solution, SolveInfo(result.iterations, time.perf_counter() - started, result.converged)
+
+    def _with_half_fallback(self, run, b, x0):
+        """Run a solve; with float16 storage, a FloatingPointError for finite b and x0
+        means the stored matrix is non-finite (raise) or a product overflowed: rescale
+        the matrix by 1/16 and run again, at most HALF_RETRIES times. If that does not
+        help, the original scale is restored (re-assembly) before the error is raised."""
+        scale = self._half_scale
+        for attempt in range(HALF_RETRIES + 1):
+            try:
+                return run()
+            except FloatingPointError:
+                if self._half is None or not self._inputs_finite(b, x0):
+                    raise
+                if attempt == HALF_RETRIES:
+                    if self._half_scale != scale:
+                        self._half_scale, self._assembled = scale, False
+                    raise
+                self._lower_half_scale()
+
+    def _gmres(self, b, x0, rtol, restart, maxiter, check_every):
+        P = self.preconditioner
+        if P is None:
+            result = gmres(self.apply, b, x0=x0, rtol=rtol, restart=restart,
+                           maxiter=maxiter, xp=cp, check_every=check_every)
+            return result, result.solution
+        # right preconditioning: A P^-1 y = b, x = P^-1 y
+        result = gmres(lambda y: self.apply(P.solve(y)), b, x0=None if x0 is None else P.apply(x0),
+                       rtol=rtol, restart=restart, maxiter=maxiter, xp=cp, check_every=check_every)
+        return result, P.solve(result.solution)
+
+    @staticmethod
+    def _inputs_finite(b, x0):
+        finite = cp.isfinite(b).all()
+        if x0 is not None:
+            finite &= cp.isfinite(x0).all()
+        return bool(finite.get())
+
+    def _lower_half_scale(self, factor=16.0):
+        """Error path only: check the float16 matrix once; if it is finite, the failure was
+        an overflowing product, so divide the stored parts and the scale by ``factor``
+        (exact for powers of two, apart from entries pushed into subnormals). The lower
+        scale stays until the body's block is assembled again (a new or deformed shape;
+        every frame in free space), which chooses the scale afresh."""
+        real, imag = self._half
+        if not bool((cp.isfinite(real).all() & cp.isfinite(imag).all()).get()):
+            raise FloatingPointError("BEM float16 matrix contains NaN or Inf "
+                                     "(degenerate surface elements?)")
+        real *= 1.0 / factor
+        imag *= 1.0 / factor
+        self._half_scale /= factor
+        self.half_rescales += 1
 
     def scattered(self, points, u):
         """Scattered field at points for one surface density ``u``."""
