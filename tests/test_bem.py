@@ -214,5 +214,111 @@ class SceneSolverTests(unittest.TestCase):
             BemSceneSolver(small_config(boundary=walls))
 
 
+@unittest.skipUnless(GPU, "cupy not installed")
+class DeformingFrameTests(unittest.TestCase):
+    """FocusSession with deformed=True: warm starts and a stale (still exact) preconditioner."""
+
+    CENTERS = np.array([[x, y, 0.0] for x in (-0.00525, 0.00525) for y in (-0.00525, 0.00525)])
+    TARGET = np.array([0.0, 0.001, 0.014])
+
+    def counting(self):
+        """Count block-Jacobi builds (patched where RigidBEM.assemble looks the class up)."""
+        from algorithm.bem import solver as module
+
+        builds = {"n": 0}
+        original = module.BlockJacobi
+
+        class Counted(original):
+            def __init__(self, *args, **kwargs):
+                builds["n"] += 1
+                super().__init__(*args, **kwargs)
+
+        module.BlockJacobi = Counted
+        self.addCleanup(setattr, module, "BlockJacobi", original)
+        return builds
+
+    def sphere(self):
+        from algorithm.bem.solver import icosphere
+
+        return icosphere(0.008, 3, center=(0.0, 0.0, 0.03))
+
+    @staticmethod
+    def bent(vertices, frame):
+        out = vertices.copy()
+        out[:, 2] += 2e-4 * frame * np.sin(vertices[:, 0] / 0.004)
+        return out
+
+    def test_deformed_frames_reuse_the_preconditioner_and_stay_accurate(self):
+        from algorithm.bem.realtime import FocusSession
+
+        vertices, faces = self.sphere()
+        cold = FocusSession(self.CENTERS, 0.009, K, block_size=128)  # frame 1 solved from zero
+        cold.set_surface(self.bent(vertices, 1), faces)
+        cold.response_row(self.TARGET)
+        builds = self.counting()
+        session = FocusSession(self.CENTERS, 0.009, K, block_size=128, preconditioner_refresh=3)
+        exact = FocusSession(self.CENTERS, 0.009, K, rtol=1e-6, scattered_orders=(8, 32),
+                             block_size=None, half_precision=False)
+        counts = []
+        for frame in range(6):
+            surface = self.bent(vertices, frame)
+            session.set_surface(surface, faces, deformed=frame > 0)
+            counts.append(builds["n"])
+            phases = session.phases(self.TARGET[None])
+            self.assertEqual(session.timings["warm"], frame > 0)  # the warm start reached GMRES
+            if frame == 1:  # and saved iterations against a cold solve of the same surface
+                self.assertLess(session.timings["iterations"], cold.timings["iterations"])
+            exact.set_surface(surface, faces)
+            h = exact.response_row(self.TARGET)
+            eta = abs(np.sum(h * np.exp(1j * phases))) ** 2 / np.abs(h).sum() ** 2
+            self.assertGreater(eta, 0.9999)
+        # frames 1-3 reuse frame 0's preconditioner, frame 4 rebuilds (refresh = 3), frame 5 reuses
+        self.assertEqual(counts, [1, 1, 1, 1, 2, 2])
+        session.set_surface(vertices, faces)  # not declared as a deformation: start afresh
+        self.assertEqual(builds["n"], 3)
+        self.assertEqual(session._previous, {})
+
+    def test_a_stale_preconditioner_is_refreshed_in_rigid_frames(self):
+        from algorithm.bem.realtime import FocusSession
+
+        builds = self.counting()
+        vertices, faces = self.sphere()
+        session = FocusSession(self.CENTERS, 0.009, K, block_size=128, preconditioner_refresh=3)
+        counts = []
+        for frame in range(7):  # two deformations, then rigid motion of the last shape
+            surface = self.bent(vertices, min(frame, 2)) + [0.0, 0.0, 0.0003 * max(frame - 2, 0)]
+            session.set_surface(surface, faces, rigid_motion=frame > 2, deformed=0 < frame <= 2)
+            counts.append(builds["n"])
+            session.phases(self.TARGET[None])
+        # stale after frames 1-2 and still counted in rigid frame 3; rebuilt in frame 4 for the
+        # current shape, which later rigid frames keep
+        self.assertEqual(counts, [1, 1, 1, 1, 2, 2, 2])
+
+    def test_clearly_more_warm_iterations_trigger_a_rebuild(self):
+        from algorithm.bem.realtime import FocusSession
+
+        builds = self.counting()
+        vertices, faces = self.sphere()
+        session = FocusSession(self.CENTERS, 0.009, K, block_size=128)
+        session.set_surface(vertices, faces)
+        session.phases(self.TARGET[None])  # cold: not a reference
+        session.set_surface(self.bent(vertices, 1), faces, deformed=True)
+        self.assertIsNone(session._fresh_iterations)
+        session.phases(self.TARGET[None])  # first warm frame: the reference
+        reference = session.timings["iterations"]
+        session.set_surface(self.bent(vertices, 2), faces, deformed=True)
+        self.assertEqual(session._fresh_iterations, reference)
+        self.assertEqual(builds["n"], 1)
+        # a cold frame (e.g. a new focus) with many iterations does not count ...
+        session.timings.update(iterations=10 * reference + 10, warm=False)
+        session.set_surface(self.bent(vertices, 3), faces, deformed=True)
+        self.assertEqual(builds["n"], 1)
+        # ... a warm one does
+        session.timings.update(iterations=int(1.5 * reference) + 2, warm=True)
+        session.set_surface(self.bent(vertices, 4), faces, deformed=True)
+        self.assertEqual(builds["n"], 2)
+        self.assertIsNone(session._fresh_iterations)
+
+
 if __name__ == "__main__":
     unittest.main()

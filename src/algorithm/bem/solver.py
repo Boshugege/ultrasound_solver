@@ -200,9 +200,12 @@ class RigidBEM:
         points = np.atleast_2d(np.asarray(points, float))
         return np.concatenate([points * sign + offset for sign, offset in zip(signs, offsets)])
 
-    def update_geometry(self, vertices, faces, reuse_shape=False):
+    def update_geometry(self, vertices, faces, reuse_shape=False, keep_preconditioner=False):
         """Upload a new surface. ``reuse_shape=True`` means the surface moved rigidly:
-        the self terms and the obstacle-only matrix are kept (they are invariant)."""
+        the self terms and the obstacle-only matrix are kept (they are invariant).
+        ``keep_preconditioner=True`` (same faces, slightly deformed) keeps the previous
+        block-Jacobi: right preconditioning stays exact with any fixed preconditioner,
+        a stale one only costs iterations while saving its rebuild."""
         cp.cuda.Stream.null.synchronize()
         started = time.perf_counter()
         faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
@@ -218,7 +221,9 @@ class RigidBEM:
         if not reuse_shape:
             self.hself = self_hypersingular(geo["triangles"], self.k, xp=cp)
             self.A_obstacle = None
-            self.preconditioner = None
+            if not (keep_preconditioner and self.preconditioner is not None
+                    and self.preconditioner.n == geo["n"]):
+                self.preconditioner = None
         self.A = None
         self._assembled = False
         cp.cuda.Stream.null.synchronize()
