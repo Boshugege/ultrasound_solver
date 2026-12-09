@@ -32,7 +32,7 @@ add_cuda_dll_directories()
 import cupy as cp
 import numpy as np
 
-from algorithm.bem.realtime import Apertures, aperture_response
+from algorithm.bem.realtime import Apertures, aperture_responses
 from algorithm.bem.solver import RigidBEM, aperture_sources, icosphere
 from algorithm.physics.conservative_helmholtz import FACES, boundary_type
 from algorithm.physics.transducer_array import TransducerArray
@@ -86,6 +86,10 @@ def obstacle_surface(obstacle, element_size):
 
         return reflector_from_config(obstacle, element_size)
     raise ValueError(f"bem backend supports sphere, mesh and reflector obstacles, got {kind!r}")
+
+
+SOLVE_BATCH = 32  # right-hand sides per lockstep GMRES (memory: 2 x 32 x (restart + 1) x n complex64:
+                  # the Krylov bases and the workspace holding a contiguous copy of their prefix)
 
 
 class BemSceneSolver:
@@ -156,11 +160,13 @@ class BemSceneSolver:
 
     def target_response(self, points):
         """Exact responses (points x transducers) at the configured amplitudes, by
-        reciprocity: one BEM solve per point (none without obstacles)."""
+        reciprocity: one BEM solve per point (none without obstacles), SOLVE_BATCH
+        points at a time in one lockstep GMRES."""
         points = np.atleast_2d(np.asarray(points, float))
-        rows = [cp.asnumpy(aperture_response(self.bem, p, self._direct, self._scattered, self.rtol)[0])
-                for p in points]
-        return np.array(rows) * self.transducers.amplitudes[None, :]
+        rows = [cp.asnumpy(aperture_responses(self.bem, points[start:start + SOLVE_BATCH], self._direct,
+                                              self._scattered, self.rtol)[0])
+                for start in range(0, len(points), SOLVE_BATCH)]
+        return np.concatenate(rows) * self.transducers.amplitudes[None, :]
 
     def field_at(self, points, phases=None):
         phases = self.transducers.phases if phases is None else np.asarray(phases, float)
@@ -258,11 +264,16 @@ class BemSceneSolver:
         emitters = np.asarray(emitters)
         U = cp.zeros((bem.n, weight_columns.shape[1]), dtype=cp.complex64)
         if bem.n:
-            for column in range(weight_columns.shape[1]):
-                b = sum(self._surface_rhs(e, w) for e, w in zip(emitters, weight_columns[:, column]) if w != 0)
-                U[:, column], info = bem.solve(b, rtol=self.rtol)
-                if not info.converged:
-                    raise RuntimeError(f"BEM GMRES did not converge ({info.iterations} iterations)")
+            for first in range(0, weight_columns.shape[1], SOLVE_BATCH):  # lockstep GMRES per batch
+                columns = range(first, min(first + SOLVE_BATCH, weight_columns.shape[1]))
+                B = cp.zeros((bem.n, len(columns)), dtype=cp.complex64)
+                for i, column in enumerate(columns):
+                    for e, w in zip(emitters, weight_columns[:, column]):
+                        if w != 0:
+                            B[:, i] += self._surface_rhs(e, w)
+                U[:, columns.start:columns.stop], info = bem.solve_many(B, rtol=self.rtol)
+                if not info.converged.all():
+                    raise RuntimeError(f"BEM GMRES did not converge ({info.iterations.max()} iterations)")
         if self._grid is None:
             self._grid = self._grid_points()
         fields = np.empty((self.total_dofs, weight_columns.shape[1]), dtype=np.complex128)

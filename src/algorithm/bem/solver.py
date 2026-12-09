@@ -31,7 +31,7 @@ import cupy as cp
 import numpy as np
 
 from algorithm.bem import kernels
-from algorithm.bem.krylov import gmres
+from algorithm.bem.krylov import gmres, gmres_batched
 
 def geometry_arrays(vertices, faces, xp=np) -> dict:
     """Per-triangle data; faces must be oriented so normals point into the air."""
@@ -120,6 +120,13 @@ class SolveInfo:
     converged: bool
 
 
+@dataclass
+class BatchSolveInfo:
+    iterations: np.ndarray  # (K,) Arnoldi products of each column
+    seconds: float
+    converged: np.ndarray  # (K,) bool
+
+
 def image_group(planes):
     """Reflections across axis-aligned rigid planes [(axis, position), ...], at most one
     per axis (perpendicular planes keep the image method exact). Returns (signs, offsets)
@@ -189,10 +196,12 @@ class BlockJacobi:
         self.n = n
 
     def _multiply(self, matrices, v):
-        padded = cp.concatenate([v, cp.zeros(1, dtype=v.dtype)])
-        out = cp.zeros(self.n + 1, dtype=v.dtype)
-        out[self.index] = cp.matmul(matrices, padded[self.index][..., None])[..., 0]
-        return out[: self.n]
+        """Block-diagonal product with a vector (n,) or with the columns of (n, K)."""
+        columns = v.reshape(v.shape[0], -1)
+        padded = cp.concatenate([columns, cp.zeros((1, columns.shape[1]), dtype=v.dtype)])
+        out = cp.zeros((self.n + 1, columns.shape[1]), dtype=v.dtype)
+        out[self.index] = cp.matmul(matrices, padded[self.index])
+        return out[: self.n].reshape(v.shape)
 
     def solve(self, v):
         return self._multiply(self.inverses, v)
@@ -359,9 +368,21 @@ class RigidBEM:
         cp.cuda.Stream.null.synchronize()
         started = time.perf_counter()
         result, solution = self._with_half_fallback(
-            lambda: self._gmres(b, x0, rtol, restart, maxiter, check_every), b, x0)
+            lambda: self._gmres(gmres, b, x0, rtol, restart, maxiter, check_every), b, x0)
         cp.cuda.Stream.null.synchronize()
         return solution, SolveInfo(result.iterations, time.perf_counter() - started, result.converged)
+
+    def solve_many(self, B, X0=None, rtol=1e-5, restart=100, maxiter=500, check_every=1):
+        """``solve`` for every column of B (n, K) at once (lockstep GMRES, one matrix pass
+        per step for all columns). Returns (U (n, K), BatchSolveInfo)."""
+        if not self._assembled:
+            self.assemble()
+        cp.cuda.Stream.null.synchronize()
+        started = time.perf_counter()
+        result, solution = self._with_half_fallback(
+            lambda: self._gmres(gmres_batched, B, X0, rtol, restart, maxiter, check_every), B, X0)
+        cp.cuda.Stream.null.synchronize()
+        return solution, BatchSolveInfo(result.iterations, time.perf_counter() - started, result.converged)
 
     def _with_half_fallback(self, run, b, x0):
         """Run a solve; with float16 storage, a FloatingPointError for finite b and x0
@@ -381,15 +402,15 @@ class RigidBEM:
                     raise
                 self._lower_half_scale()
 
-    def _gmres(self, b, x0, rtol, restart, maxiter, check_every):
+    def _gmres(self, method, b, x0, rtol, restart, maxiter, check_every):
         P = self.preconditioner
         if P is None:
-            result = gmres(self.apply, b, x0=x0, rtol=rtol, restart=restart,
-                           maxiter=maxiter, xp=cp, check_every=check_every)
+            result = method(self.apply, b, x0, rtol=rtol, restart=restart,
+                            maxiter=maxiter, xp=cp, check_every=check_every)
             return result, result.solution
         # right preconditioning: A P^-1 y = b, x = P^-1 y
-        result = gmres(lambda y: self.apply(P.solve(y)), b, x0=None if x0 is None else P.apply(x0),
-                       rtol=rtol, restart=restart, maxiter=maxiter, xp=cp, check_every=check_every)
+        result = method(lambda y: self.apply(P.solve(y)), b, None if x0 is None else P.apply(x0),
+                        rtol=rtol, restart=restart, maxiter=maxiter, xp=cp, check_every=check_every)
         return result, P.solve(result.solution)
 
     @staticmethod

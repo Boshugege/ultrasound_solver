@@ -60,6 +60,29 @@ def aperture_response(bem, target, direct, scattered, rtol, x0=None, incident=No
     return row, u, info
 
 
+def aperture_responses(bem, targets, direct, scattered, rtol, X0=None, incidents=None, timings=None):
+    """``aperture_response`` for several targets with one lockstep GMRES solve (one pass
+    over the matrix per step for all of them). ``incidents`` optionally passes the
+    monopoles' (value, gradient) on the surface, one pair per target.
+    Returns (rows (K, transducers), surface densities U (n, K) or None, info or None)."""
+    targets = np.atleast_2d(np.asarray(targets, float))
+    clock = _Clock(timings)
+    rows = cp.stack([direct.integrate(bem.point_field(direct.points, t)) for t in targets])
+    clock("direct")
+    if bem.n == 0:
+        return rows, None, None
+    if incidents is None:
+        incidents = [bem.point_source(bem.geo["centroids"], t) for t in targets]
+    B = cp.stack([bem.rhs(value, gradient) for value, gradient in incidents], axis=1)
+    clock("incident")
+    U, info = bem.solve_many(B, X0=X0, rtol=rtol)
+    clock("solve")
+    rows = rows + cp.stack([scattered.integrate(bem.scattered(scattered.points, U[:, i]))
+                            for i in range(len(targets))])
+    clock("scattered")
+    return rows, U, info
+
+
 class _Clock:
     """Accumulates synchronised GPU wall time per stage into ``timings`` (if given)."""
 
@@ -141,8 +164,37 @@ class FocusSession:
         return cp.asnumpy(row)
 
     def phases(self, targets):
-        """Response-alignment phases (rad) for one or several targets."""
+        """Response-alignment phases (rad) for one or several targets (several targets:
+        one batched solve for all of them)."""
         targets = np.atleast_2d(np.asarray(targets, float))
-        combined = sum(np.conj(self.response_row(target, slot))
-                       for slot, target in enumerate(targets))
+        if len(targets) == 1:
+            combined = np.conj(self.response_row(targets[0], 0))
+        else:
+            combined = np.conj(self.response_rows(targets)).sum(axis=0)
         return np.mod(np.angle(combined), 2 * np.pi)
+
+    def response_rows(self, targets):
+        """``response_row`` for several targets (slots 0, 1, ...) with one lockstep GMRES
+        solve; each slot keeps its own warm start."""
+        bem, targets = self.bem, np.atleast_2d(np.asarray(targets, float))
+        timings = {}
+        clock = _Clock(timings)
+        X0, incidents = None, None
+        if bem.n:
+            incidents = [bem.point_source(bem.geo["centroids"], target) for target in targets]
+            warm = [slot in self._previous and self._previous[slot][0].shape == incidents[slot][0].shape
+                    for slot in range(len(targets))]
+            if any(warm):  # slots without a previous solution start from zero
+                X0 = cp.zeros((bem.n, len(targets)), dtype=cp.complex64)
+                for slot in np.flatnonzero(warm):
+                    u_old, value_old = self._previous[slot]
+                    X0[:, slot] = u_old * (incidents[slot][0] / value_old)
+        clock("incident")
+        rows, U, info = aperture_responses(bem, targets, self.direct, self.scattered, self.rtol, X0,
+                                           incidents, timings)
+        if U is not None:
+            for slot in range(len(targets)):
+                self._previous[slot] = (U[:, slot], incidents[slot][0])
+        self.timings.update(timings, iterations=0 if info is None else int(info.iterations.max()),
+                            warm=X0 is not None and all(warm))
+        return cp.asnumpy(rows)
